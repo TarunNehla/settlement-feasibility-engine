@@ -17,6 +17,7 @@ from feasibility.models import (
     Client,
     CreditorRules,
     Offer,
+    default_first_payment_date,
     offer_total_cents,
     program_fee_cents,
 )
@@ -282,11 +283,14 @@ def _smallest_sufficient(
 
 def _unschedulable_reason(client: Client, offer: Offer) -> str | None:
     """A date conflict that no amount of money could resolve, if there is one."""
-    start = offer.first_payment_date
-    if start is not None and start <= client.as_of_date:
+    supplied = offer.first_payment_date
+    start = supplied or default_first_payment_date(client)
+    if start <= client.as_of_date:
+        origin = "" if supplied is not None else " (derived from first_draft_date)"
         return (
-            f"first_payment_date {start.isoformat()} is on or before as_of_date "
-            f"{client.as_of_date.isoformat()}, so the offer cannot be scheduled"
+            f"first payment date {start.isoformat()}{origin} is on or before "
+            f"as_of_date {client.as_of_date.isoformat()}, so the offer cannot be "
+            "scheduled"
         )
     if client.as_of_date >= client.last_draft_date:
         return (

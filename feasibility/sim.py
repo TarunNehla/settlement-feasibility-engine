@@ -61,35 +61,28 @@ def cadence_dates(client: Client, offer: Offer) -> list[date]:
     ``as_of_date``: that balance is already settled, so a payment placed there
     would be funded from the wrong point in time and could never actually happen.
 
-    The two ends are not treated symmetrically, because only the lower one can
-    contradict the offer itself:
+    The rule is the same whether the start date was supplied or derived. §5.1
+    requires payments to occupy consecutive cadence dates *starting at*
+    ``first_payment_date``, and when the offer omits it §3 defines it as the end of
+    the first draft's month — equally fixed either way. So a start on or before
+    ``as_of_date`` leaves nothing schedulable and the offer is infeasible.
 
-    * an **explicit** ``first_payment_date`` on or before ``as_of_date`` is
-      contradictory input — a contractual date that has already passed. Silently
-      re-dating a creditor's payment schedule is not ours to do, so nothing is
-      schedulable and the offer comes back infeasible.
-    * an **omitted** ``first_payment_date`` is derived (end of the first draft's
-      month), and for a client whose drafts began months ago that default
-      legitimately lands in the past. No contractual date is being overridden, so
-      the cadence simply starts at its first schedulable date.
+    Advancing the start to the next future cadence date was tempting, and wrong: it
+    returns a schedule that violates §5.1's placement rule. A conservative verdict
+    cannot break a stated constraint, whereas a silently re-timed schedule does.
+    The cost is that a mid-program client whose offer omits ``first_payment_date``
+    has no schedulable window at all — recorded as an assumption in the README.
 
     Not capped by ``max_payments`` — that caps creditor payments only. Later
     cadence dates remain usable as fee-only dates.
     """
-    if (
-        offer.first_payment_date is not None
-        and offer.first_payment_date <= client.as_of_date
-    ):
+    start = offer.first_payment_date or default_first_payment_date(client)
+    if start <= client.as_of_date:
         return []
 
-    start = offer.first_payment_date or default_first_payment_date(client)
     horizon = client.last_draft_date
     months = (horizon.year * 12 + horizon.month) - (start.year * 12 + start.month) + 1
-    return [
-        d
-        for d in monthly_payment_dates(start, max(0, months))
-        if client.as_of_date < d <= horizon
-    ]
+    return [d for d in monthly_payment_dates(start, max(0, months)) if d <= horizon]
 
 
 def future_drafts(client: Client) -> list[DatedAmount]:

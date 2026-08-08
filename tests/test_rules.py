@@ -9,9 +9,9 @@ import pytest
 
 from factories import make_client, make_offer, make_rules
 from feasibility.engine import evaluate_offer
-from feasibility.models import load_offer, offer_total_cents
+from feasibility.models import default_first_payment_date, load_offer, offer_total_cents
 from feasibility.money import round_half_up
-from feasibility.shapes import candidates, payment_floors
+from feasibility.shapes import _compositions, candidates, payment_floors
 from feasibility.sim import DatedAmount, cadence_dates, net_deltas
 from invariants import assert_schedule_valid
 
@@ -169,6 +169,34 @@ def test_a_schedule_reachable_only_by_singleton_runs_is_found():
     assert_schedule_valid(client, offer, rules, result)
 
 
+def test_the_floor_vector_survives_a_large_segment_count():
+    """Regression: the composition budget used to drop the only legal schedule.
+
+    16 payments with tier floors 1..16 sum to exactly the $1.36 offer total, so every
+    payment is pinned to its floor and `[1, 2, ..., 16]` is the *only* legal vector.
+    It needs all 16 runs to be singletons, and there are 2**15 placements — far past
+    the budget. Generating fewest-parts-first never reached it, so an affordable
+    offer came back infeasible asking for one extra cent.
+    """
+    rules = make_rules(
+        max_terms=16, max_payments=16, min_payment_cents=1, max_token_pays=99,
+        min_payment_tiers=[[n, n] for n in range(2, 17)], max_segments=16,
+    )
+    floors = payment_floors(16, rules)
+    assert sum(floors) == 136  # pinned: nothing but the floor vector can fit
+
+    assert tuple([1] * 16) in _compositions(16, 16)
+    assert list(range(1, 17)) in candidates(136, rules, 16)
+
+    client = make_client(9, 18)  # 9c per month, so 9*i cents by cadence date i
+    offer = make_offer(136, settlement_pct=1.0)
+    result = evaluate_offer(client, offer, rules)
+
+    assert result.feasible is True
+    assert [r.creditor_payment_cents for r in result.schedule] == list(range(1, 17))
+    assert_schedule_valid(client, offer, rules, result)
+
+
 def test_segment_cap_is_ignored_when_ballooning_is_allowed():
     """§4: a balloon may use as many levels as the floors produce."""
     client = make_client(10000, 6)
@@ -248,27 +276,27 @@ def test_cadence_stops_at_the_horizon_not_at_max_payments():
     assert all(row.date <= client.last_draft_date for row in result.schedule)
 
 
-def test_cadence_never_starts_on_or_before_as_of_date():
-    """Regression: a mid-program client used to get a schedule dated in the past.
+def test_a_derived_first_payment_date_in_the_past_is_not_advanced():
+    """A mid-program client whose derived start has passed has no schedulable window.
 
-    Drafts began in January and it is now mid-June, so the spec's *derived* default
-    (end of the first draft's month) is 2026-01-31 — five months settled. Those
-    drafts are already inside current_balance_cents, so a payment placed there would
-    be funded from the wrong point in time. No explicit first_payment_date is
-    involved: this is reachable through the assignment's own default rule.
+    Drafts began in January and it is now mid-June, so §3's derived default — end of
+    the first draft's month — is 2026-01-31, five months settled. §5.1 requires
+    payments to *start* there, so advancing to the next future cadence date would
+    return a schedule that breaks the placement rule. Infeasible is the honest
+    answer, and the reason says it is a date conflict rather than a cash shortfall.
     """
     client = make_client(10000, 12, current_balance_cents=60000, as_of_date=date(2026, 6, 15))
     offer = make_offer(30000, settlement_pct=1.0, first_payment_date=None)
-    rules = make_rules(program_fee_pct=0.2)
 
-    cadence = cadence_dates(client, offer)
-    assert cadence[0] == date(2026, 6, 30)  # first schedulable date, not Jan 31
-    assert all(d > client.as_of_date for d in cadence)
+    assert default_first_payment_date(client) == date(2026, 1, 31)
+    assert cadence_dates(client, offer) == []
 
-    result = evaluate_offer(client, offer, rules)
-    assert result.feasible is True
-    assert all(row.date > client.as_of_date for row in result.schedule)
-    assert_schedule_valid(client, offer, rules, result)
+    result = evaluate_offer(client, offer, make_rules(program_fee_pct=0.2))
+    assert result.feasible is False
+    assert result.schedule is None
+    reason = result.additional_funds.lump_sum.reason
+    assert "derived from first_draft_date" in reason
+    assert "structural" not in reason
 
 
 def test_an_explicit_first_payment_date_in_the_past_is_not_silently_re_dated():

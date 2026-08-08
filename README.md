@@ -15,7 +15,7 @@ python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
 
 python run.py cases/case1_feasible_even   # prints the Result as JSON
-pytest -q                                 # 57 tests, run from the repo root
+pytest -q                                 # 58 tests, run from the repo root
 ```
 
 ## Layout
@@ -319,9 +319,18 @@ buy nothing and cost readability.
   thing I would fix given more time.
 - **Step-placement enumeration is capped** at 4000 compositions
   (`shapes._MAX_COMPOSITIONS`), since the count grows as `2**(k-1)` when
-  `max_segments` is large. Compositions are generated fewest-parts-first, so a
-  truncation drops the most elaborate staircases and keeps the simple ones. No
-  realistic rulebook reaches the cap: `k = 12` with `max_segments = 4` gives 232.
+  `max_segments` is large. What the cap drops is therefore load-bearing, so the
+  ordering is deliberate rather than incidental: the flat line comes first, then
+  "singleton runs, then one tail run" for each permitted part count, and only then
+  the exhaustive enumeration. That priority family is the one the objective wants —
+  it lets the early payments each sit on their own floor — and its last member is
+  the all-singleton placement, the only one that can produce the floor vector
+  itself. That matters because when `sum(floors) == offer_total` every payment is
+  pinned to its floor and the floor vector is the *sole* legal schedule; generating
+  fewest-parts-first used to drop it and report an affordable offer infeasible.
+  For scale, `k = 12` with `max_segments = 4` gives 232 placements and never
+  approaches the cap; `k = 16` with `max_segments = 16` has 32768 and relies
+  entirely on the ordering.
 - **A zero program fee makes the objective inert.** Every candidate ties and the
   tie-break decides alone. Case 3 is this case, and it is why case 3 returns
   `k = 5` rather than `k = 6`.
@@ -332,17 +341,21 @@ buy nothing and cost readability.
   non-decreasing, those equal to the base minimum are always a prefix, so "at most
   N may equal the base" is equivalent to "position N+1 onward must exceed it". The
   invariant checker also verifies the count directly, from the other direction.
-- **The cadence is bounded at both ends**, and the two ends are not symmetrical.
-  `first_payment_date` past the horizon yields zero cadence dates and a
-  structurally infeasible offer, not a crash. At the bottom end, nothing may be
-  scheduled on or before `as_of_date` — that balance is already settled, so a
-  payment there would be funded from the wrong point in time. An **explicit**
-  `first_payment_date` in the past is treated as contradictory input and the offer
-  is unschedulable, because silently advancing a contractual date would rewrite the
-  creditor's schedule. An **omitted** one is derived, so for a client whose drafts
-  began months ago the cadence simply starts at its first schedulable date. Both
-  cases report a reason naming the date conflict rather than blaming a cash
-  shortfall.
+- **The cadence is bounded at both ends.** `first_payment_date` past the horizon
+  yields zero cadence dates and an infeasible offer, not a crash. A start date on
+  or before `as_of_date` does the same: that balance is already settled, so a
+  payment there would be funded from the wrong point in time. **The rule is the
+  same whether the start was supplied or derived** — §5.1 requires payments to
+  start *at* `first_payment_date`, and §3 makes the omitted case equally fixed at
+  the end of the first draft's month. Advancing the start to the next future
+  cadence date would return `feasible: true` for a schedule that breaks §5.1, so
+  the offer is reported infeasible instead: a conservative verdict cannot violate
+  a stated constraint, whereas a re-timed schedule does. Both cases report a
+  reason naming the date conflict rather than blaming a cash shortfall.
+  **Consequence worth stating plainly:** a mid-program client whose offer omits
+  `first_payment_date` has no schedulable window at all, because the derived
+  default has already passed. Such an offer must carry an explicit
+  `first_payment_date` to be evaluable.
 - **`as_of_date` on or after the horizon** leaves no schedulable date at all, so no
   lump can be placed and none is reported.
 - **Cases 2, 3 and 4 have `original_balance == current_balance`.** Only case 1
@@ -354,7 +367,7 @@ buy nothing and cost readability.
 
 ## Tests
 
-57 tests. `tests/invariants.py` holds a checker that runs the entire §5 checklist
+58 tests. `tests/invariants.py` holds a checker that runs the entire §5 checklist
 against a returned schedule — exact sum, consecutive placement, non-decreasing
 order, floors, the token count, bank-fee placement, no fee before the first
 payment, the segment cap, the date window at both ends, and non-negative balances. It deliberately

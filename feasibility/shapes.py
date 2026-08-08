@@ -110,30 +110,57 @@ def _balloon(total: int, k: int, rules: CreditorRules) -> list[list[int]]:
 
 
 def _compositions(k: int, max_parts: int) -> list[tuple[int, ...]]:
-    """Run-length tuples summing to ``k``, fewest parts first.
+    """Run-length tuples summing to ``k``, most useful first.
 
     A staircase is fully described by its run lengths plus one level per run, so
     enumerating these enumerates every possible step placement — the single-run
     tuple being the flat line.
+
+    Order matters because the count grows as ``2**(k-1)`` and the tail is dropped
+    once the budget runs out. The placements the objective most wants therefore go
+    first and can never be dropped: the flat line, then "singleton runs, then one
+    tail run" for each permitted part count. That family is what lets the early
+    payments each sit on their own floor, and at ``max_parts >= k`` its last member
+    is the all-singleton placement — the only one that can produce the floor vector
+    itself, which is the sole legal schedule whenever ``sum(floors) == offer_total``.
     """
+    parts_max = min(max_parts, k)
     out: list[tuple[int, ...]] = []
-    for parts in range(1, min(max_parts, k) + 1):
-        _extend(out, (), k, parts)
+    seen: set[tuple[int, ...]] = set()
+
+    def add(runs: tuple[int, ...]) -> None:
+        if runs not in seen:
+            seen.add(runs)
+            out.append(runs)
+
+    add((k,))
+    for parts in range(2, parts_max + 1):
+        add((1,) * (parts - 1) + (k - parts + 1,))
+
+    for parts in range(2, parts_max + 1):
         if len(out) >= _MAX_COMPOSITIONS:
             break
+        rest: list[tuple[int, ...]] = []
+        _extend(rest, (), k, parts, _MAX_COMPOSITIONS - len(out))
+        for runs in rest:
+            add(runs)
     return out
 
 
 def _extend(
-    out: list[tuple[int, ...]], prefix: tuple[int, ...], remaining: int, parts_left: int
+    out: list[tuple[int, ...]],
+    prefix: tuple[int, ...],
+    remaining: int,
+    parts_left: int,
+    budget: int,
 ) -> None:
-    if len(out) >= _MAX_COMPOSITIONS:
+    if len(out) >= budget:
         return
     if parts_left == 1:
         out.append(prefix + (remaining,))
         return
     for length in range(1, remaining - parts_left + 2):
-        _extend(out, prefix + (length,), remaining - length, parts_left - 1)
+        _extend(out, prefix + (length,), remaining - length, parts_left - 1, budget)
 
 
 def _close(
