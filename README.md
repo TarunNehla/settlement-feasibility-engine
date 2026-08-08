@@ -15,7 +15,7 @@ python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
 
 python run.py cases/case1_feasible_even   # prints the Result as JSON
-pytest -q                                 # 54 tests, run from the repo root
+pytest -q                                 # 57 tests, run from the repo root
 ```
 
 ## Layout
@@ -332,8 +332,19 @@ buy nothing and cost readability.
   non-decreasing, those equal to the base minimum are always a prefix, so "at most
   N may equal the base" is equivalent to "position N+1 onward must exceed it". The
   invariant checker also verifies the count directly, from the other direction.
-- **`first_payment_date` past the horizon** yields zero cadence dates and a
-  structurally infeasible offer, not a crash.
+- **The cadence is bounded at both ends**, and the two ends are not symmetrical.
+  `first_payment_date` past the horizon yields zero cadence dates and a
+  structurally infeasible offer, not a crash. At the bottom end, nothing may be
+  scheduled on or before `as_of_date` — that balance is already settled, so a
+  payment there would be funded from the wrong point in time. An **explicit**
+  `first_payment_date` in the past is treated as contradictory input and the offer
+  is unschedulable, because silently advancing a contractual date would rewrite the
+  creditor's schedule. An **omitted** one is derived, so for a client whose drafts
+  began months ago the cadence simply starts at its first schedulable date. Both
+  cases report a reason naming the date conflict rather than blaming a cash
+  shortfall.
+- **`as_of_date` on or after the horizon** leaves no schedulable date at all, so no
+  lump can be placed and none is reported.
 - **Cases 2, 3 and 4 have `original_balance == current_balance`.** Only case 1
   distinguishes them, so it is the only case that catches reading the wrong field
   for the fee or the offer.
@@ -343,10 +354,10 @@ buy nothing and cost readability.
 
 ## Tests
 
-54 tests. `tests/invariants.py` holds a checker that runs the entire §5 checklist
+57 tests. `tests/invariants.py` holds a checker that runs the entire §5 checklist
 against a returned schedule — exact sum, consecutive placement, non-decreasing
 order, floors, the token count, bank-fee placement, no fee before the first
-payment, the segment cap, the horizon, and non-negative balances. It deliberately
+payment, the segment cap, the date window at both ends, and non-negative balances. It deliberately
 **re-derives** floors, the cadence, and the balances from `feasibility.models` and
 the spec text rather than importing the solver's own helpers, so a shared bug in
 `shapes.py` or `sim.py` cannot hide from it. Every feasible fixture is run through

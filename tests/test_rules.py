@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from datetime import date
+from datetime import date, timedelta
 
 import pytest
 
@@ -12,7 +12,7 @@ from feasibility.engine import evaluate_offer
 from feasibility.models import load_offer, offer_total_cents
 from feasibility.money import round_half_up
 from feasibility.shapes import candidates, payment_floors
-from feasibility.sim import cadence_dates
+from feasibility.sim import DatedAmount, cadence_dates, net_deltas
 from invariants import assert_schedule_valid
 
 
@@ -246,6 +246,65 @@ def test_cadence_stops_at_the_horizon_not_at_max_payments():
     payments = assert_schedule_valid(client, offer, rules, result)
     assert len(payments) <= 2
     assert all(row.date <= client.last_draft_date for row in result.schedule)
+
+
+def test_cadence_never_starts_on_or_before_as_of_date():
+    """Regression: a mid-program client used to get a schedule dated in the past.
+
+    Drafts began in January and it is now mid-June, so the spec's *derived* default
+    (end of the first draft's month) is 2026-01-31 — five months settled. Those
+    drafts are already inside current_balance_cents, so a payment placed there would
+    be funded from the wrong point in time. No explicit first_payment_date is
+    involved: this is reachable through the assignment's own default rule.
+    """
+    client = make_client(10000, 12, current_balance_cents=60000, as_of_date=date(2026, 6, 15))
+    offer = make_offer(30000, settlement_pct=1.0, first_payment_date=None)
+    rules = make_rules(program_fee_pct=0.2)
+
+    cadence = cadence_dates(client, offer)
+    assert cadence[0] == date(2026, 6, 30)  # first schedulable date, not Jan 31
+    assert all(d > client.as_of_date for d in cadence)
+
+    result = evaluate_offer(client, offer, rules)
+    assert result.feasible is True
+    assert all(row.date > client.as_of_date for row in result.schedule)
+    assert_schedule_valid(client, offer, rules, result)
+
+
+def test_an_explicit_first_payment_date_in_the_past_is_not_silently_re_dated():
+    """A contractual date that has already passed is contradictory input.
+
+    Advancing it would quietly rewrite the creditor's payment schedule, so the
+    offer is unschedulable instead — and the reason says so rather than blaming a
+    cash shortfall.
+    """
+    client = make_client(10000, 4, current_balance_cents=20000)
+    offer = make_offer(10000, settlement_pct=1.0, first_payment_date=date(2025, 12, 31))
+
+    assert cadence_dates(client, offer) == []
+
+    result = evaluate_offer(client, offer, make_rules())
+    assert result.feasible is False
+    assert result.schedule is None
+    reason = result.additional_funds.lump_sum.reason
+    assert "on or before as_of_date" in reason
+    assert "structural" not in reason
+    assert result.additional_funds.lump_sum.amount_cents is None
+
+
+def test_extra_credits_dated_on_or_before_as_of_are_ignored():
+    """The Part 2 lump must obey the same as_of rule the ledger does."""
+    client = make_client(10000, 3)
+    on_as_of = DatedAmount(client.as_of_date, 10000)
+    after = DatedAmount(client.as_of_date + timedelta(days=1), 10000)
+
+    baseline = net_deltas(client)
+    assert net_deltas(client, extra_credits=(on_as_of,)) == baseline  # dropped
+    assert client.as_of_date not in baseline
+    # the day after lands on the first draft, so it adds to what is already there
+    assert net_deltas(client, extra_credits=(after,))[after.date] == (
+        baseline[after.date] + 10000
+    )
 
 
 def test_first_payment_date_defaults_to_end_of_the_first_draft_month():

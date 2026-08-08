@@ -54,15 +54,42 @@ class Simulation:
 
 
 def cadence_dates(client: Client, offer: Offer) -> list[date]:
-    """Every cadence date from the first payment date through the horizon.
+    """Schedulable cadence dates: after ``as_of_date``, through the horizon.
+
+    Bounded at *both* ends. The upper bound is the §3 horizon. The lower bound is
+    the same §3 rule that makes this module skip ledger entries dated on or before
+    ``as_of_date``: that balance is already settled, so a payment placed there
+    would be funded from the wrong point in time and could never actually happen.
+
+    The two ends are not treated symmetrically, because only the lower one can
+    contradict the offer itself:
+
+    * an **explicit** ``first_payment_date`` on or before ``as_of_date`` is
+      contradictory input — a contractual date that has already passed. Silently
+      re-dating a creditor's payment schedule is not ours to do, so nothing is
+      schedulable and the offer comes back infeasible.
+    * an **omitted** ``first_payment_date`` is derived (end of the first draft's
+      month), and for a client whose drafts began months ago that default
+      legitimately lands in the past. No contractual date is being overridden, so
+      the cadence simply starts at its first schedulable date.
 
     Not capped by ``max_payments`` — that caps creditor payments only. Later
     cadence dates remain usable as fee-only dates.
     """
+    if (
+        offer.first_payment_date is not None
+        and offer.first_payment_date <= client.as_of_date
+    ):
+        return []
+
     start = offer.first_payment_date or default_first_payment_date(client)
     horizon = client.last_draft_date
     months = (horizon.year * 12 + horizon.month) - (start.year * 12 + start.month) + 1
-    return [d for d in monthly_payment_dates(start, max(0, months)) if d <= horizon]
+    return [
+        d
+        for d in monthly_payment_dates(start, max(0, months))
+        if client.as_of_date < d <= horizon
+    ]
 
 
 def future_drafts(client: Client) -> list[DatedAmount]:
@@ -107,6 +134,8 @@ def net_deltas(
         else:
             deltas[e.date] = deltas.get(e.date, 0) - e.amount_cents
     for c in extra_credits:
+        if c.date <= client.as_of_date:
+            continue  # same rule as the ledger: that balance is already settled
         deltas[c.date] = deltas.get(c.date, 0) + c.amount_cents
     return deltas
 

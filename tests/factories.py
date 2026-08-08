@@ -30,7 +30,10 @@ def make_client(
     draft_day: int = 1,
     current_balance_cents: int = 0,
     debits: tuple[tuple[date, int], ...] = (),
+    as_of_date: date | None = None,
 ) -> Client:
+    """Drafts on the 1st from Jan 2026. ``as_of_date`` defaults to the day before
+    the first one; pass it explicitly to build a client already mid-program."""
     dates = draft_dates(months, day=draft_day)
     ledger = [LedgerEntry(d, draft_amount_cents, "credit") for d in dates]
     ledger += [LedgerEntry(d, cents, "debit") for d, cents in debits]
@@ -39,7 +42,7 @@ def make_client(
         draft_day=draft_day,
         first_draft_date=dates[0],
         last_draft_date=dates[-1],
-        as_of_date=dates[0] - timedelta(days=1),
+        as_of_date=as_of_date if as_of_date is not None else dates[0] - timedelta(days=1),
         current_balance_cents=current_balance_cents,
         ledger=ledger,
     )

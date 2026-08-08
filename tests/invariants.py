@@ -37,10 +37,19 @@ def expected_floors(k: int, rules: CreditorRules) -> list[int]:
 
 
 def expected_cadence(client: Client, offer: Offer) -> list[date]:
+    if (
+        offer.first_payment_date is not None
+        and offer.first_payment_date <= client.as_of_date
+    ):
+        return []
     start = offer.first_payment_date or default_first_payment_date(client)
     horizon = client.last_draft_date
     span = (horizon.year * 12 + horizon.month) - (start.year * 12 + start.month) + 1
-    return [d for d in monthly_payment_dates(start, max(0, span)) if d <= horizon]
+    return [
+        d
+        for d in monthly_payment_dates(start, max(0, span))
+        if client.as_of_date < d <= horizon
+    ]
 
 
 def replay_balances(client: Client, schedule) -> dict[date, int]:
@@ -113,8 +122,11 @@ def assert_schedule_valid(
     if not (rules.even_pays or rules.is_ballooning_allowed):
         assert len(set(payments)) <= rules.max_segments
 
-    # §3 horizon: nothing scheduled past last_draft_date.
-    assert all(r.date <= client.last_draft_date for r in schedule)
+    # §3 horizon: nothing scheduled past last_draft_date. And nothing scheduled on
+    # or before as_of_date either — that balance is already settled, so a row there
+    # would be funded from the wrong point in time. The absence of this second
+    # assertion is what let past-dated schedules pass the whole checklist.
+    assert all(client.as_of_date < r.date <= client.last_draft_date for r in schedule)
 
     # §5.10 never negative, and the reported balances must be reproducible.
     balances = replay_balances(client, schedule)

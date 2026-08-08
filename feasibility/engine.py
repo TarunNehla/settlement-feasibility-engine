@@ -199,18 +199,24 @@ def minimum_additional_funds(
 
     # An earlier lump is weakly more useful, so the single earliest permitted date
     # dominates every other choice — which makes the L found there the global
-    # minimum, and spares us searching over dates as well as amounts.
-    lump_date = min(client.as_of_date + timedelta(days=1), client.last_draft_date)
-    lump = _smallest_sufficient(
-        lambda cents: solve(
-            client,
-            offer,
-            rules,
-            extra_credits=(DatedAmount(lump_date, cents),),
+    # minimum, and spares us searching over dates as well as amounts. It must land
+    # strictly after as_of_date (earlier is already inside current_balance_cents)
+    # and on or before the horizon; when no such date exists there is nowhere to
+    # put a lump at all.
+    lump_date = client.as_of_date + timedelta(days=1)
+    if lump_date <= client.last_draft_date:
+        lump = _smallest_sufficient(
+            lambda cents: solve(
+                client,
+                offer,
+                rules,
+                extra_credits=(DatedAmount(lump_date, cents),),
+            )
+            is not None,
+            ceiling,
         )
-        is not None,
-        ceiling,
-    )
+    else:
+        lump = None
 
     increment = _smallest_sufficient(
         lambda cents: solve(client, offer, rules, draft_increment_cents=cents)
@@ -224,9 +230,12 @@ def minimum_additional_funds(
         round_half_up(INCREMENT_GUARDRAIL_PCT * client.draft_amount_cents),
     )
 
-    lump_ok, lump_reason = _verdict(lump, lump_cap, "lump sum")
+    # A contradictory first_payment_date is not a cash shortfall, and must not be
+    # reported as one.
+    blocker = _unschedulable_reason(client, offer)
+    lump_ok, lump_reason = _verdict(lump, lump_cap, "lump sum", blocker)
     increment_ok, increment_reason = _verdict(
-        increment, increment_cap, "monthly increment"
+        increment, increment_cap, "monthly increment", blocker
     )
 
     return AdditionalFunds(
@@ -271,8 +280,28 @@ def _smallest_sufficient(
     return high
 
 
-def _verdict(amount: int | None, cap: int, label: str) -> tuple[bool, str]:
+def _unschedulable_reason(client: Client, offer: Offer) -> str | None:
+    """A date conflict that no amount of money could resolve, if there is one."""
+    start = offer.first_payment_date
+    if start is not None and start <= client.as_of_date:
+        return (
+            f"first_payment_date {start.isoformat()} is on or before as_of_date "
+            f"{client.as_of_date.isoformat()}, so the offer cannot be scheduled"
+        )
+    if client.as_of_date >= client.last_draft_date:
+        return (
+            f"as_of_date {client.as_of_date.isoformat()} is on or after the horizon "
+            f"{client.last_draft_date.isoformat()}, leaving no schedulable dates"
+        )
+    return None
+
+
+def _verdict(
+    amount: int | None, cap: int, label: str, blocker: str | None = None
+) -> tuple[bool, str]:
     if amount is None:
+        if blocker:
+            return False, blocker
         return False, (
             f"no {label} makes this offer feasible; the constraint is structural, "
             "not a cash shortfall"
