@@ -74,6 +74,19 @@ def future_drafts(client: Client) -> list[DatedAmount]:
     ]
 
 
+def committed_debits_total(client: Client) -> int:
+    """Debits already promised to other settled debts, still ahead of us.
+
+    They draw on the same account, so any bound on how much extra funding could
+    possibly help has to cover them as well as this offer.
+    """
+    return sum(
+        e.amount_cents
+        for e in client.ledger
+        if e.date > client.as_of_date and e.type == "debit"
+    )
+
+
 def net_deltas(
     client: Client,
     *,

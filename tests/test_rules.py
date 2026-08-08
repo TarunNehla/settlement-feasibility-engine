@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import json
 from datetime import date
+
+import pytest
 
 from factories import make_client, make_offer, make_rules
 from feasibility.engine import evaluate_offer
+from feasibility.models import load_offer, offer_total_cents
 from feasibility.money import round_half_up
-from feasibility.shapes import payment_floors
+from feasibility.shapes import candidates, payment_floors
 from feasibility.sim import cadence_dates
 from invariants import assert_schedule_valid
 
@@ -128,6 +132,41 @@ def test_max_segments_of_two_permits_one_step_and_no_more():
     payments = _payments(client, offer, rules)
 
     assert len(set(payments)) == 2
+
+
+def test_every_step_placement_is_enumerated_including_all_singleton_runs():
+    """Regression: the generator used to miss whole families of legal staircases.
+
+    With floors [1, 2, 2] and three segments, `[1, 2, 7]` is legal, but the old
+    generator only produced a low run plus an equalized tail and never emitted it.
+    """
+    rules = make_rules(
+        max_terms=3, max_payments=3, min_payment_cents=1,
+        min_payment_tiers=[[2, 2]], max_token_pays=9, max_segments=3,
+    )
+    assert [1, 2, 7] in candidates(10, rules, 3)
+
+
+def test_a_schedule_reachable_only_by_singleton_runs_is_found():
+    """The same gap, end to end: this offer used to be reported infeasible.
+
+    Cash reaching the account is throttled by committed debits to $10, $30, $100
+    cumulative. Only [$10, $20, $70] fits inside that, and it needs each of the
+    three runs to be a single payment — the shape the old generator could not build.
+    """
+    client = make_client(7000, 4, debits=((date(2026, 1, 1), 6000), (date(2026, 2, 1), 5000)))
+    offer = make_offer(10000, settlement_pct=1.0)
+    rules = make_rules(
+        max_terms=3, max_payments=3, min_payment_cents=1000,
+        min_payment_tiers=[[2, 2000]], max_token_pays=9, max_segments=3,
+    )
+
+    result = evaluate_offer(client, offer, rules)
+
+    assert result.feasible is True
+    assert [r.creditor_payment_cents for r in result.schedule] == [1000, 2000, 7000]
+    assert all(r.balance_cents == 0 for r in result.schedule)
+    assert_schedule_valid(client, offer, rules, result)
 
 
 def test_segment_cap_is_ignored_when_ballooning_is_allowed():
@@ -277,6 +316,50 @@ def test_round_half_up_never_rounds_to_even():
     assert round_half_up(2.5) == 3  # builtin round gives 2
     assert round_half_up(-2.5) == -3  # away from zero
     assert round_half_up(2.4) == 2
+
+
+def test_load_offer_accepts_the_field_name_the_spec_documents(tmp_path):
+    path = tmp_path / "offer.json"
+    path.write_text(
+        json.dumps(
+            {
+                "creditor": "SpecCo",
+                "creditor_balance_cents": 100000,
+                "original_balance_cents": 120000,
+                "settlement_pct": 0.5,
+                "first_payment_date": "2026-01-31",
+            }
+        )
+    )
+    offer = load_offer(path)
+    assert offer.creditor_balance_cents == 100000
+    assert offer_total_cents(offer) == 50000
+
+
+def test_load_offer_still_accepts_the_name_the_fixtures_ship_with(tmp_path):
+    path = tmp_path / "offer.json"
+    path.write_text(
+        json.dumps(
+            {
+                "creditor": "LegacyCo",
+                "current_balance_cents": 100000,
+                "original_balance_cents": 120000,
+                "settlement_pct": 0.5,
+            }
+        )
+    )
+    assert load_offer(path).creditor_balance_cents == 100000
+
+
+def test_load_offer_rejects_an_offer_with_neither_balance_field(tmp_path):
+    path = tmp_path / "offer.json"
+    path.write_text(
+        json.dumps(
+            {"creditor": "BrokenCo", "original_balance_cents": 1, "settlement_pct": 0.5}
+        )
+    )
+    with pytest.raises(KeyError):
+        load_offer(path)
 
 
 def test_offer_total_and_program_fee_use_half_up_rounding():

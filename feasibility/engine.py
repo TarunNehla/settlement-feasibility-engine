@@ -26,6 +26,7 @@ from feasibility.sim import (
     DatedAmount,
     Simulation,
     cadence_dates,
+    committed_debits_total,
     future_drafts,
     simulate,
 )
@@ -182,14 +183,18 @@ def minimum_additional_funds(
     larger total.
     """
     total = offer_total_cents(offer)
-    # Hard upper bound on either lever: the entire outflow. If that much fails to
-    # help, the blocker is not cash — the rulebook admits no legal payment vector,
-    # or too few cadence dates fit before the horizon.
+    # Hard upper bound on either lever: every cent that will ever leave the account,
+    # this offer plus the debits already committed to other settled debts. Funding
+    # that much on day one covers every later debit whatever the credits do, so if
+    # it still fails the blocker is not cash — the rulebook admits no legal payment
+    # vector, or too few cadence dates fit before the horizon. Leaving the committed
+    # debits out of this bound made large pre-existing shortfalls look structural.
     ceiling = max(
         1,
         total
         + program_fee_cents(offer, rules)
-        + max_creditor_payments(rules) * rules.bank_fee_cents,
+        + max_creditor_payments(rules) * rules.bank_fee_cents
+        + committed_debits_total(client),
     )
 
     # An earlier lump is weakly more useful, so the single earliest permitted date

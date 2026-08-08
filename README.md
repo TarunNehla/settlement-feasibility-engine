@@ -15,7 +15,7 @@ python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
 
 python run.py cases/case1_feasible_even   # prints the Result as JSON
-pytest -q                                 # 48 tests, run from the repo root
+pytest -q                                 # 54 tests, run from the repo root
 ```
 
 ## Layout
@@ -63,11 +63,12 @@ won't divide evenly across the tail without breaking either the segment cap or
 non-decreasing order. Any direct construction needs backtracking, at which point
 it *is* a search — just a less obvious one.
 
-The legal space is also tiny: at most `min(max_payments, max_terms, cadence dates)`
-values of `k`, times a step position, is roughly 50 vectors. Enumerating them is
-exhaustively correct and effectively free (the full suite runs in 0.06s). This is
-not brute force standing in for a smarter method; at this size it *is* the
-smarter method.
+The legal space is also small. `k` is capped by
+`min(max_payments, max_terms, cadence dates)`, and each `k` contributes one vector
+per step placement: 6 candidates for case 1, 9 for case 2, 70 for case 4.
+Simulating all of them costs well under a millisecond, so enumeration is both
+exhaustively correct over that space and effectively free. This is not brute force
+standing in for a smarter method; at this size it *is* the smarter method.
 
 ### The fee needs no search
 
@@ -158,25 +159,27 @@ still reported as `"balloon"`.
 
 ### Staircase — and where the steps go
 
-Two levels: a low run held at the floor, then one step up. For each possible run
-length `j` the low level is the *highest floor within that run* (i.e. as low as
-the rules permit), and the tail is whatever makes the sum exact. Every `j` is
-generated and the objective picks between them, so step placement is an outcome,
-not a rule.
+A staircase is fully described by its **run lengths** plus one level per run, so
+step placement is enumerated by generating every composition of `k` into at most
+`max_segments` parts. `(12,)` is the flat line; `(5, 5)` is one step at the
+halfway mark; `(1, 1, 1)` is three singleton runs. Nothing is prescribed — the
+objective picks between them.
 
-Exactness constrains this: the tail must be uniform to stay within two levels,
-which requires `(offer_total - j × low) % (k - j) == 0`. Where it doesn't divide,
-`low` is nudged up by a cent at a time — at most `k - j` tries, since the
-congruence repeats with that period. Nudging `low` is preferred over raising the
-tail because it is the smallest possible concession: it costs a few cents early
-rather than restructuring the schedule.
+Within a placement each level sits as low as the rules allow: on the highest floor
+inside its run, or on the previous level where that binds. The final level then
+absorbs whatever makes the sum exact. Where that doesn't divide evenly across the
+last run, the last *free* level is nudged up a cent at a time — at most
+`runs[-1]` tries, since each nudge shifts the remainder by a fixed step and the
+residues cycle with that period. Nudging is preferred over restructuring because
+it is the smallest possible concession.
 
-When `max_segments >= 3` there's a second option — keep `low` exactly on its floor
-and split the tail as-equal-as-possible, spending the third level on the remainder.
-Both candidates are generated and scored.
+`max_segments == 1` leaves only the single-run composition, i.e. a flat line, which
+exists only when `offer_total` divides evenly by `k`.
 
-`max_segments == 1` collapses to a flat line, and only exists when `offer_total`
-divides evenly by `k`.
+An earlier version generated only "a low run plus a step" and "a low run plus an
+equalized tail", which turned out to miss whole families of legal staircases — and
+therefore to report `feasible: false` for offers that had a valid schedule. See
+limitations for what the composition enumeration still doesn't cover.
 
 ### Tie-breaks
 
@@ -226,12 +229,13 @@ still reports its amount, with a `reason`.
 
 ## Assumptions
 
-1. **The offer's balance field is `current_balance_cents`, not
-   `creditor_balance_cents`.** ASSIGNMENT.md §3 states the field was renamed, but
-   the skeleton was not: `models.Offer`, `load_offer`, and all four
-   `cases/*/offer.json` use `current_balance_cents`. Code and fixtures agree with
-   each other, so I followed them rather than the prose. Renaming would break the
-   provided cases.
+1. **The offer's balance field is read under either name.** ASSIGNMENT.md §3
+   renames it to `creditor_balance_cents`, but the skeleton was not updated:
+   `models.Offer`, `load_offer`, and all four `cases/*/offer.json` shipped with
+   `current_balance_cents`. `Offer` now uses the documented name, and `load_offer`
+   accepts either JSON key — so a conforming offer loads *and* the provided
+   fixtures still work. Missing both raises `KeyError`. The client's SDA balance
+   keeps `current_balance_cents`, which §3 says is unchanged.
 
 2. **`round()` in the provided `models.py` was a bug, and I fixed it.**
    `offer_total_cents` and `program_fee_cents` used Python's builtin `round` on a
@@ -260,8 +264,11 @@ still reports its amount, with a `reason`.
    vector at any `k` (say `offer_total` below `min_payment_cents`), or if no
    cadence date fits before the horizon, then no amount of money helps. I report
    `null` with `within_guardrail: false` and a reason saying the constraint is
-   structural. Detected by probing the entire outflow, which is a hard upper bound
-   on any useful contribution. JSON keys are unchanged.
+   structural. Detected by probing the entire outflow — this offer, our fee, the
+   bank fees, **and** every debit already committed to other settled debts, which
+   draw on the same account. Funding that much on day one covers every later debit
+   whatever the credits do, so it is a genuine upper bound on any useful
+   contribution. JSON keys are unchanged.
 
 8. **A balloon is taken whenever permitted**, and **`even_pays` beats a permitted
    balloon** — both argued above.
@@ -283,8 +290,9 @@ space for an answer available in one backward pass.
 Rejected. A balloon is just a payment vector; giving it a private path would mean
 two implementations of §5 to keep in agreement.
 
-**Exhaustively enumerating staircases of 3 and 4 levels.** Not done — see
-limitations.
+**Hand-writing a couple of staircase templates** rather than enumerating step
+placements. That is what I did first, and it was wrong: it produced incorrect
+*verdicts*, not merely suboptimal schedules. Replaced by composition enumeration.
 
 **Solving Part 2 arithmetically from the cash shortfall.** Rejected as unsound;
 see above.
@@ -297,13 +305,23 @@ buy nothing and cost readability.
 
 ## Known edge cases and limitations
 
-- **The staircase generator is not exhaustive above two levels.** It explores
-  two-level staircases at every step position, plus a three-level variant when
-  `max_segments >= 3`. With `max_segments == 4` there could in principle be a
-  four-level vector that banks the fee marginally earlier. I judged the added
-  search space poor value against the objective, since the first level — the one
-  the objective actually cares about — is already at its floor in the candidates
-  generated. This is the main place I traded completeness for simplicity.
+- **The staircase generator covers every step placement but not every level
+  assignment.** All compositions of `k` into at most `max_segments` runs are
+  enumerated, each with its levels pushed as low as the floors and monotonicity
+  allow. What is *not* enumerated is a deliberately raised early level within a
+  fixed placement: with floors `[1, 2, 2]` and total 10 it generates `[1, 2, 7]`
+  but not `[1, 4, 5]`. Raising an early level pays the creditor more, sooner, which
+  the objective never prefers — it can only ever be needed when the resulting large
+  final payment is unaffordable, and the flat line and shorter schedules cover most
+  of that ground. Closing the gap fully means enumerating level values, whose range
+  is `offer_total / k` wide; I judged that poor value here. **This remains the one
+  place where a `feasible: false` could in principle be wrong**, so it is the first
+  thing I would fix given more time.
+- **Step-placement enumeration is capped** at 4000 compositions
+  (`shapes._MAX_COMPOSITIONS`), since the count grows as `2**(k-1)` when
+  `max_segments` is large. Compositions are generated fewest-parts-first, so a
+  truncation drops the most elaborate staircases and keeps the simple ones. No
+  realistic rulebook reaches the cap: `k = 12` with `max_segments = 4` gives 232.
 - **A zero program fee makes the objective inert.** Every candidate ties and the
   tie-break decides alone. Case 3 is this case, and it is why case 3 returns
   `k = 5` rather than `k = 6`.
@@ -325,7 +343,7 @@ buy nothing and cost readability.
 
 ## Tests
 
-48 tests. `tests/invariants.py` holds a checker that runs the entire §5 checklist
+54 tests. `tests/invariants.py` holds a checker that runs the entire §5 checklist
 against a returned schedule — exact sum, consecutive placement, non-decreasing
 order, floors, the token count, bank-fee placement, no fee before the first
 payment, the segment cap, the horizon, and non-negative balances. It deliberately

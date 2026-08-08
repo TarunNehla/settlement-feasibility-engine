@@ -103,6 +103,35 @@ def test_increment_guardrail_floor_beats_the_percentage_on_small_drafts():
     assert increment.within_guardrail is True
 
 
+def test_funding_search_covers_debits_committed_to_other_debts():
+    """Regression: a large committed debit used to be reported as structural.
+
+    The search ceiling only counted this offer, our fee and the bank fees, so the
+    probe gave up long before reaching the amount that actually closes a $1,000
+    committed shortfall — and wrongly concluded that no money could help.
+    """
+    client = make_client(10000, 5, debits=((date(2026, 3, 1), 100000),))
+    offer = make_offer(100, settlement_pct=1.0)
+    rules = make_rules(min_payment_cents=100)
+
+    funds = evaluate_offer(client, offer, rules).additional_funds
+
+    assert funds.lump_sum.amount_cents == 70100
+    assert funds.monthly_increment.amount_cents == 23367
+
+    lump = funds.lump_sum
+    at = lambda cents: solve(
+        client, offer, rules, extra_credits=(DatedAmount(lump.date, cents),)
+    )
+    assert at(lump.amount_cents) is not None
+    assert at(lump.amount_cents - 1) is None
+
+    # Both are far past their guardrails, but they are reported as numbers rather
+    # than as "no amount of money helps".
+    assert lump.within_guardrail is False
+    assert "guardrail" in lump.reason
+
+
 def test_no_amount_helps_when_the_offer_is_below_the_minimum_payment():
     """A rulebook that admits no legal vector is not a cash shortfall."""
     client = make_client(10000, 5)

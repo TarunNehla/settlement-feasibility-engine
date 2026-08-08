@@ -14,6 +14,12 @@ from __future__ import annotations
 
 from feasibility.models import CreditorRules
 
+# Guard against a rulebook with a large max_segments and a long horizon, where the
+# number of step placements grows as 2**(k-1). Compositions are generated with the
+# fewest parts first, so a truncation drops the most elaborate staircases and keeps
+# the simple ones.
+_MAX_COMPOSITIONS = 4000
+
 
 def max_creditor_payments(rules: CreditorRules) -> int:
     return min(rules.max_payments, rules.max_terms)
@@ -103,53 +109,100 @@ def _balloon(total: int, k: int, rules: CreditorRules) -> list[list[int]]:
     return [head + [total - sum(head)]]
 
 
-def _staircase(total: int, k: int, rules: CreditorRules) -> list[list[int]]:
-    """Low run at the floor, then a step up; at most ``max_segments`` levels.
+def _compositions(k: int, max_parts: int) -> list[tuple[int, ...]]:
+    """Run-length tuples summing to ``k``, fewest parts first.
 
-    For each possible length ``j`` of the low run we take the *lowest* level the
-    floors allow, then the tail is whatever makes the sum exact. The tail has to
-    be uniform to stay inside two levels, which needs
-    ``(total - j * low) % (k - j) == 0``; the smallest qualifying ``low`` is found
-    by nudging it up at most ``k - j`` cents, since the congruence repeats with
-    that period. When a third level is available we can instead keep ``low`` at
-    its floor and split the tail as-equal-as-possible.
-
-    Every candidate is returned; which ``j`` actually serves the objective best is
-    settled by simulation.
+    A staircase is fully described by its run lengths plus one level per run, so
+    enumerating these enumerates every possible step placement — the single-run
+    tuple being the flat line.
     """
+    out: list[tuple[int, ...]] = []
+    for parts in range(1, min(max_parts, k) + 1):
+        _extend(out, (), k, parts)
+        if len(out) >= _MAX_COMPOSITIONS:
+            break
+    return out
+
+
+def _extend(
+    out: list[tuple[int, ...]], prefix: tuple[int, ...], remaining: int, parts_left: int
+) -> None:
+    if len(out) >= _MAX_COMPOSITIONS:
+        return
+    if parts_left == 1:
+        out.append(prefix + (remaining,))
+        return
+    for length in range(1, remaining - parts_left + 2):
+        _extend(out, prefix + (length,), remaining - length, parts_left - 1)
+
+
+def _close(
+    runs: tuple[int, ...], free_levels: list[int], run_floors: list[int], total: int
+) -> list[int] | None:
+    """Force the final level to whatever makes the sum exact, or give up.
+
+    Returns ``None`` when the remainder does not divide evenly across the last run,
+    or when the level it implies would break monotonicity or its own floor.
+    """
+    used = sum(length * level for length, level in zip(runs, free_levels))
+    remainder = total - used
+    last_length = runs[-1]
+    if remainder <= 0 or remainder % last_length:
+        return None
+    last = remainder // last_length
+    previous = free_levels[-1] if free_levels else 0
+    if last < max(previous, run_floors[-1]):
+        return None
+
+    vector: list[int] = []
+    for length, level in zip(runs, free_levels):
+        vector.extend([level] * length)
+    vector.extend([last] * last_length)
+    return vector
+
+
+def _levels_for(
+    runs: tuple[int, ...], total: int, floors: list[int]
+) -> list[list[int]]:
+    """One vector per step placement: levels as low as the rules allow.
+
+    Each level sits on the highest floor inside its run, or on the previous level
+    where that binds — the lowest the objective can push it. The final level then
+    absorbs whatever makes the sum exact. Where that does not divide evenly, the
+    last free level is nudged up a cent at a time; at most ``runs[-1]`` tries are
+    needed, since each nudge shifts the remainder by a fixed step and the residues
+    cycle with that period.
+    """
+    run_floors: list[int] = []
+    position = 0
+    for length in runs:
+        run_floors.append(max(floors[position : position + length]))
+        position += length
+
+    minimal: list[int] = []
+    previous = 0
+    for i in range(len(runs) - 1):
+        previous = max(previous, run_floors[i])
+        minimal.append(previous)
+
+    for nudge in range(runs[-1] + 1):
+        levels = list(minimal)
+        if nudge:
+            if not levels:
+                break  # a single run has no free level to nudge
+            levels[-1] += nudge
+        vector = _close(runs, levels, run_floors, total)
+        if vector is not None:
+            return [vector]
+    return []
+
+
+def _staircase(total: int, k: int, rules: CreditorRules) -> list[list[int]]:
+    """Every step placement permitted by ``max_segments``, at its lowest levels."""
     floors = payment_floors(k, rules)
     out: list[list[int]] = []
-
-    if total % k == 0:
-        out.append([total // k] * k)
-
-    if rules.max_segments < 2:
-        return out
-
-    for j in range(1, k):
-        rest = k - j
-        low_floor = max(floors[:j])
-        tail_floor = max(max(floors[j:]), low_floor)
-        # low <= total // k is exactly the condition for tail >= low.
-        cap = total // k
-        if low_floor <= cap:
-            for low in range(low_floor, min(cap, low_floor + rest - 1) + 1):
-                remaining = total - j * low
-                if remaining % rest:
-                    continue
-                tail = remaining // rest
-                # tail shrinks as low grows, so a short tail here stays short.
-                if tail >= tail_floor:
-                    out.append([low] * j + [tail] * rest)
-                break
-
-        if rules.max_segments >= 3:
-            remaining = total - j * low_floor
-            if remaining >= rest * tail_floor:
-                tail = _as_equal_as_possible(remaining, rest)
-                if tail[0] >= tail_floor:
-                    out.append([low_floor] * j + tail)
-
+    for runs in _compositions(k, rules.max_segments):
+        out.extend(_levels_for(runs, total, floors))
     return out
 
 
@@ -164,9 +217,14 @@ def candidates(total: int, rules: CreditorRules, max_dates: int) -> list[list[in
     """
     generate = _GENERATORS[shape_for(rules)]
     k_max = min(max_creditor_payments(rules), max_dates)
+    seen: set[tuple[int, ...]] = set()
     out: list[list[int]] = []
     for k in range(1, k_max + 1):
         for payments in generate(total, k, rules):
+            key = tuple(payments)
+            if key in seen:
+                continue
+            seen.add(key)
             if is_valid(payments, total, rules):
                 out.append(payments)
     return out

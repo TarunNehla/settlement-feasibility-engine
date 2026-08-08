@@ -40,7 +40,10 @@ class Client:
 @dataclass
 class Offer:
     creditor: str
-    current_balance_cents: int
+    # The creditor's balance today, which the settlement percentage applies to.
+    # Named per ASSIGNMENT.md §3; the client's SDA balance keeps the old
+    # current_balance_cents name. See load_offer for the JSON key handling.
+    creditor_balance_cents: int
     original_balance_cents: int
     settlement_pct: float
     # Optional. When omitted, default to the end of the month of first_draft_date
@@ -137,11 +140,23 @@ def load_client(path: str | Path) -> Client:
 
 
 def load_offer(path: str | Path) -> Offer:
+    """Load an offer, accepting either spelling of the creditor's balance.
+
+    ASSIGNMENT.md §3 renames this field to ``creditor_balance_cents``, but every
+    fixture in ``cases/`` still ships the old ``current_balance_cents``. Reading
+    both keeps the documented contract working without breaking the given cases.
+    """
     raw = json.loads(Path(path).read_text())
     fpd = raw.get("first_payment_date")
+    if "creditor_balance_cents" in raw:
+        creditor_balance = raw["creditor_balance_cents"]
+    elif "current_balance_cents" in raw:
+        creditor_balance = raw["current_balance_cents"]
+    else:
+        raise KeyError("offer is missing creditor_balance_cents")
     return Offer(
         creditor=raw["creditor"],
-        current_balance_cents=int(raw["current_balance_cents"]),
+        creditor_balance_cents=int(creditor_balance),
         original_balance_cents=int(raw["original_balance_cents"]),
         settlement_pct=float(raw["settlement_pct"]),
         first_payment_date=_d(fpd) if fpd else None,
@@ -174,7 +189,7 @@ def load_case(case_dir: str | Path) -> tuple[Client, Offer, CreditorRules]:
 
 
 def offer_total_cents(offer: Offer) -> int:
-    return pct_of_cents(offer.settlement_pct, offer.current_balance_cents)
+    return pct_of_cents(offer.settlement_pct, offer.creditor_balance_cents)
 
 
 def program_fee_cents(offer: Offer, rules: CreditorRules) -> int:

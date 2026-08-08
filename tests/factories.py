@@ -54,7 +54,7 @@ def make_offer(
 ) -> Offer:
     return Offer(
         creditor="TestCo",
-        current_balance_cents=owed_cents,
+        creditor_balance_cents=owed_cents,
         original_balance_cents=original_cents if original_cents is not None else owed_cents,
         settlement_pct=settlement_pct,
         first_payment_date=first_payment_date,
