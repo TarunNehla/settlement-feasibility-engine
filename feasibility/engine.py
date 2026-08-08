@@ -9,10 +9,18 @@ serialized shape of ``Result`` (so the runner and tests work).
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from datetime import date
 
-from feasibility.models import Client, CreditorRules, Offer
+from feasibility.models import (
+    Client,
+    CreditorRules,
+    Offer,
+    offer_total_cents,
+    program_fee_cents,
+)
+from feasibility.shapes import candidates, shape_for
+from feasibility.sim import DatedAmount, Simulation, cadence_dates, simulate
 
 
 @dataclass
@@ -95,4 +103,71 @@ def evaluate_offer(client: Client, offer: Offer, rules: CreditorRules) -> Result
     feasible=False with additional_funds (minimum lump sum AND minimum monthly
     increment) when it does not.
     """
-    raise NotImplementedError("Implement evaluate_offer — see ASSIGNMENT.md")
+    best = solve(client, offer, rules)
+    if best is None:
+        # TODO(part 2): minimum lump sum and minimum monthly increment.
+        return Result(feasible=False)
+    return Result(
+        feasible=True,
+        pay_shape_used=shape_for(rules),
+        schedule=schedule_rows(best),
+    )
+
+
+def solve(
+    client: Client,
+    offer: Offer,
+    rules: CreditorRules,
+    *,
+    extra_credits: tuple[DatedAmount, ...] = (),
+    draft_increment_cents: int = 0,
+) -> Simulation | None:
+    """Best schedule under the objective, or ``None`` if the offer does not fit.
+
+    Generate every payment vector the rulebook permits for the selected shape,
+    simulate each, and keep the one that banks the program fee earliest —
+    comparing the cumulative-fee-by-date vectors lexicographically. Candidates
+    arrive with ``k`` ascending, so a tie is broken toward fewer payments (and
+    therefore fewer bank fees).
+
+    The two keyword arguments are the Part 2 levers; leaving them empty evaluates
+    the offer as it stands.
+    """
+    total = offer_total_cents(offer)
+    fee = program_fee_cents(offer, rules)
+    cadence = cadence_dates(client, offer)
+
+    best: Simulation | None = None
+    for payments in candidates(total, rules, len(cadence)):
+        sim = simulate(
+            client,
+            cadence,
+            payments,
+            rules.bank_fee_cents,
+            fee,
+            extra_credits=extra_credits,
+            draft_increment_cents=draft_increment_cents,
+        )
+        if sim is None:
+            continue
+        if best is None or sim.cumulative_fee > best.cumulative_fee:
+            best = sim
+    return best
+
+
+def schedule_rows(sim: Simulation) -> list[ScheduleRow]:
+    """One row per *used* cadence date — a date carrying a payment, a fee, or both."""
+    rows: list[ScheduleRow] = []
+    for i, d in enumerate(sim.cadence):
+        if sim.creditor_payments[i] == 0 and sim.program_fees[i] == 0:
+            continue
+        rows.append(
+            ScheduleRow(
+                date=d,
+                creditor_payment_cents=sim.creditor_payments[i],
+                program_fee_cents=sim.program_fees[i],
+                bank_fee_cents=sim.bank_fees[i],
+                balance_cents=sim.balances[i],
+            )
+        )
+    return rows
