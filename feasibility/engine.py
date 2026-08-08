@@ -10,7 +10,8 @@ serialized shape of ``Result`` (so the runner and tests work).
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, timedelta
+from typing import Callable
 
 from feasibility.models import (
     Client,
@@ -19,8 +20,19 @@ from feasibility.models import (
     offer_total_cents,
     program_fee_cents,
 )
-from feasibility.shapes import candidates, shape_for
-from feasibility.sim import DatedAmount, Simulation, cadence_dates, simulate
+from feasibility.money import round_half_up
+from feasibility.shapes import candidates, max_creditor_payments, shape_for
+from feasibility.sim import (
+    DatedAmount,
+    Simulation,
+    cadence_dates,
+    future_drafts,
+    simulate,
+)
+
+LUMP_GUARDRAIL_PCT = 0.65
+INCREMENT_GUARDRAIL_PCT = 0.40
+INCREMENT_GUARDRAIL_FLOOR_CENTS = 10000
 
 
 @dataclass
@@ -34,7 +46,9 @@ class ScheduleRow:
 
 @dataclass
 class FundsOption:
-    amount_cents: int
+    # None when no amount of money helps, i.e. the blocker is the rulebook or the
+    # horizon rather than a cash shortfall. Serializes as JSON null.
+    amount_cents: int | None
     within_guardrail: bool
     reason: str
     # lump-sum only:
@@ -105,8 +119,10 @@ def evaluate_offer(client: Client, offer: Offer, rules: CreditorRules) -> Result
     """
     best = solve(client, offer, rules)
     if best is None:
-        # TODO(part 2): minimum lump sum and minimum monthly increment.
-        return Result(feasible=False)
+        return Result(
+            feasible=False,
+            additional_funds=minimum_additional_funds(client, offer, rules),
+        )
     return Result(
         feasible=True,
         pay_shape_used=shape_for(rules),
@@ -153,6 +169,112 @@ def solve(
         if best is None or sim.cumulative_fee > best.cumulative_fee:
             best = sim
     return best
+
+
+def minimum_additional_funds(
+    client: Client, offer: Offer, rules: CreditorRules
+) -> AdditionalFunds:
+    """The two independent Part 2 answers, each with its guardrail verdict.
+
+    They are deliberately not comparable: the lump lands wherever it is most
+    useful, while an increment spread over the remaining drafts delivers part of
+    its cash after the dates that needed it. So the increment usually implies a
+    larger total.
+    """
+    total = offer_total_cents(offer)
+    # Hard upper bound on either lever: the entire outflow. If that much fails to
+    # help, the blocker is not cash — the rulebook admits no legal payment vector,
+    # or too few cadence dates fit before the horizon.
+    ceiling = max(
+        1,
+        total
+        + program_fee_cents(offer, rules)
+        + max_creditor_payments(rules) * rules.bank_fee_cents,
+    )
+
+    # An earlier lump is weakly more useful, so the single earliest permitted date
+    # dominates every other choice — which makes the L found there the global
+    # minimum, and spares us searching over dates as well as amounts.
+    lump_date = min(client.as_of_date + timedelta(days=1), client.last_draft_date)
+    lump = _smallest_sufficient(
+        lambda cents: solve(
+            client,
+            offer,
+            rules,
+            extra_credits=(DatedAmount(lump_date, cents),),
+        )
+        is not None,
+        ceiling,
+    )
+
+    increment = _smallest_sufficient(
+        lambda cents: solve(client, offer, rules, draft_increment_cents=cents)
+        is not None,
+        ceiling,
+    )
+
+    lump_cap = round_half_up(LUMP_GUARDRAIL_PCT * total)
+    increment_cap = max(
+        INCREMENT_GUARDRAIL_FLOOR_CENTS,
+        round_half_up(INCREMENT_GUARDRAIL_PCT * client.draft_amount_cents),
+    )
+
+    lump_ok, lump_reason = _verdict(lump, lump_cap, "lump sum")
+    increment_ok, increment_reason = _verdict(
+        increment, increment_cap, "monthly increment"
+    )
+
+    return AdditionalFunds(
+        lump_sum=FundsOption(
+            amount_cents=lump,
+            within_guardrail=lump_ok,
+            reason=lump_reason,
+            date=lump_date if lump is not None else None,
+        ),
+        monthly_increment=FundsOption(
+            amount_cents=increment,
+            within_guardrail=increment_ok,
+            reason=increment_reason,
+            num_drafts=len(future_drafts(client)),
+        ),
+    )
+
+
+def _smallest_sufficient(
+    is_feasible: Callable[[int], bool], ceiling: int
+) -> int | None:
+    """Least non-negative amount satisfying ``is_feasible``, or ``None`` above ``ceiling``.
+
+    Extra cash never turns a feasible schedule infeasible, so the predicate is
+    monotone: probe upward in powers of two to bracket the answer, then bisect.
+    """
+    if is_feasible(0):
+        return 0
+
+    low, high = 0, 1
+    while high < ceiling and not is_feasible(high):
+        low, high = high, min(high * 2, ceiling)
+    if not is_feasible(high):
+        return None
+
+    while low + 1 < high:  # invariant: low infeasible, high feasible
+        mid = (low + high) // 2
+        if is_feasible(mid):
+            high = mid
+        else:
+            low = mid
+    return high
+
+
+def _verdict(amount: int | None, cap: int, label: str) -> tuple[bool, str]:
+    if amount is None:
+        return False, (
+            f"no {label} makes this offer feasible; the constraint is structural, "
+            "not a cash shortfall"
+        )
+    if amount > cap:
+        return False, f"{label} of {amount} exceeds the {cap} guardrail"
+    return True, ""
 
 
 def schedule_rows(sim: Simulation) -> list[ScheduleRow]:
