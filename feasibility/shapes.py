@@ -20,6 +20,12 @@ from feasibility.models import CreditorRules
 # the simple ones.
 _MAX_COMPOSITIONS = 4000
 
+# Per step placement: how many level assignments to keep, and how much search to
+# spend finding them. Levels ascend, so these keep the lowest ones — the vectors the
+# objective wants — while bounding a range that is ``offer_total / k`` wide.
+_MAX_LEVEL_VECTORS = 6
+_MAX_LEVEL_NODES = 3000
+
 
 def max_creditor_payments(rules: CreditorRules) -> int:
     return min(rules.max_payments, rules.max_terms)
@@ -109,7 +115,27 @@ def _balloon(total: int, k: int, rules: CreditorRules) -> list[list[int]]:
     return [head + [total - sum(head)]]
 
 
-def _compositions(k: int, max_parts: int) -> list[tuple[int, ...]]:
+def _floor_runs(floors: list[int]) -> tuple[int, ...]:
+    """Run lengths of equal floors — the placement the floor vector itself needs.
+
+    Whenever ``sum(floors) == offer_total`` every payment is pinned to its floor and
+    the floor vector is the only legal schedule, so this placement must never be
+    dropped by the composition budget.
+    """
+    runs: list[int] = []
+    previous: int | None = None
+    for floor in floors:
+        if floor == previous:
+            runs[-1] += 1
+        else:
+            runs.append(1)
+        previous = floor
+    return tuple(runs)
+
+
+def _compositions(
+    k: int, max_parts: int, floors: list[int] | None = None
+) -> list[tuple[int, ...]]:
     """Run-length tuples summing to ``k``, most useful first.
 
     A staircase is fully described by its run lengths plus one level per run, so
@@ -118,11 +144,15 @@ def _compositions(k: int, max_parts: int) -> list[tuple[int, ...]]:
 
     Order matters because the count grows as ``2**(k-1)`` and the tail is dropped
     once the budget runs out. The placements the objective most wants therefore go
-    first and can never be dropped: the flat line, then "singleton runs, then one
-    tail run" for each permitted part count. That family is what lets the early
-    payments each sit on their own floor, and at ``max_parts >= k`` its last member
-    is the all-singleton placement — the only one that can produce the floor vector
-    itself, which is the sole legal schedule whenever ``sum(floors) == offer_total``.
+    first and can never be dropped:
+
+    * the flat line;
+    * the floors' own equal-value runs, which is the only placement able to produce
+      the floor vector;
+    * "singleton runs, then one tail run" for each permitted part count, the family
+      that lets the early payments each sit on their own floor.
+
+    Everything after that is the exhaustive enumeration, in ascending part count.
     """
     parts_max = min(max_parts, k)
     out: list[tuple[int, ...]] = []
@@ -134,6 +164,10 @@ def _compositions(k: int, max_parts: int) -> list[tuple[int, ...]]:
             out.append(runs)
 
     add((k,))
+    if floors is not None:
+        pinned = _floor_runs(floors)
+        if len(pinned) <= parts_max:
+            add(pinned)
     for parts in range(2, parts_max + 1):
         add((1,) * (parts - 1) + (k - parts + 1,))
 
@@ -163,72 +197,80 @@ def _extend(
         _extend(out, prefix + (length,), remaining - length, parts_left - 1, budget)
 
 
-def _close(
-    runs: tuple[int, ...], free_levels: list[int], run_floors: list[int], total: int
-) -> list[int] | None:
-    """Force the final level to whatever makes the sum exact, or give up.
-
-    Returns ``None`` when the remainder does not divide evenly across the last run,
-    or when the level it implies would break monotonicity or its own floor.
-    """
-    used = sum(length * level for length, level in zip(runs, free_levels))
-    remainder = total - used
-    last_length = runs[-1]
-    if remainder <= 0 or remainder % last_length:
-        return None
-    last = remainder // last_length
-    previous = free_levels[-1] if free_levels else 0
-    if last < max(previous, run_floors[-1]):
-        return None
-
-    vector: list[int] = []
-    for length, level in zip(runs, free_levels):
-        vector.extend([level] * length)
-    vector.extend([last] * last_length)
-    return vector
+def _run_floors(runs: tuple[int, ...], floors: list[int]) -> list[int]:
+    """The binding floor inside each run. Non-decreasing, since ``floors`` is."""
+    out: list[int] = []
+    position = 0
+    for length in runs:
+        out.append(max(floors[position : position + length]))
+        position += length
+    return out
 
 
 def _levels_for(
     runs: tuple[int, ...], total: int, floors: list[int]
 ) -> list[list[int]]:
-    """One vector per step placement: levels as low as the rules allow.
+    """Lowest level assignments for one step placement, lexicographically ascending.
 
-    Each level sits on the highest floor inside its run, or on the previous level
-    where that binds — the lowest the objective can push it. The final level then
-    absorbs whatever makes the sum exact. Where that does not divide evenly, the
-    last free level is nudged up a cent at a time; at most ``runs[-1]`` tries are
-    needed, since each nudge shifts the remainder by a fixed step and the residues
-    cycle with that period.
+    Searches levels directly rather than deriving them, because exact-sum
+    divisibility does not always allow the *minimal* level assignment. With runs
+    ``(1, 2, 2)``, floors ``[100, 300, 300, 400, 400]`` and a total of 1801, the
+    minimal first level of 100 leaves an odd remainder that a 2-payment run can
+    never absorb, whatever the levels after it — the only way through is to lift
+    the *first* level to 101. An earlier version nudged only the last free level
+    and so reported such offers infeasible.
+
+    Levels ascend, so the vectors come out lexicographically smallest first, which
+    is what the objective wants: the lowest early payments leave the most cash for
+    the fee. Several are kept rather than only the first, because the lex-smallest
+    assignment is not always the one the *cash* admits — a lower first level forces
+    a larger tail, which a thin late balance may not cover.
     """
-    run_floors: list[int] = []
-    position = 0
-    for length in runs:
-        run_floors.append(max(floors[position : position + length]))
-        position += length
+    m = len(runs)
+    run_floors = _run_floors(runs, floors)
+    found: list[list[int]] = []
+    nodes = 0
 
-    minimal: list[int] = []
-    previous = 0
-    for i in range(len(runs) - 1):
-        previous = max(previous, run_floors[i])
-        minimal.append(previous)
+    def min_rest(index: int, level: int) -> int:
+        """Cheapest way to finish from ``index`` on, given a level of ``level``."""
+        return sum(runs[j] * max(run_floors[j], level) for j in range(index, m))
 
-    for nudge in range(runs[-1] + 1):
-        levels = list(minimal)
-        if nudge:
-            if not levels:
-                break  # a single run has no free level to nudge
-            levels[-1] += nudge
-        vector = _close(runs, levels, run_floors, total)
-        if vector is not None:
-            return [vector]
-    return []
+    def search(index: int, lower: int, remaining: int, levels: list[int]) -> None:
+        nonlocal nodes
+        if len(found) >= _MAX_LEVEL_VECTORS or nodes >= _MAX_LEVEL_NODES:
+            return
+        nodes += 1
+        floor_here = max(run_floors[index], lower)
+
+        if index == m - 1:
+            length = runs[index]
+            if remaining % length == 0 and remaining // length >= floor_here:
+                found.append(levels + [remaining // length])
+            return
+
+        level = floor_here
+        while min_rest(index, level) <= remaining:
+            search(index + 1, level, remaining - runs[index] * level, levels + [level])
+            if len(found) >= _MAX_LEVEL_VECTORS or nodes >= _MAX_LEVEL_NODES:
+                return
+            level += 1
+
+    search(0, 0, total, [])
+
+    out: list[list[int]] = []
+    for levels in found:
+        vector: list[int] = []
+        for length, level in zip(runs, levels):
+            vector.extend([level] * length)
+        out.append(vector)
+    return out
 
 
 def _staircase(total: int, k: int, rules: CreditorRules) -> list[list[int]]:
     """Every step placement permitted by ``max_segments``, at its lowest levels."""
     floors = payment_floors(k, rules)
     out: list[list[int]] = []
-    for runs in _compositions(k, rules.max_segments):
+    for runs in _compositions(k, rules.max_segments, floors):
         out.extend(_levels_for(runs, total, floors))
     return out
 

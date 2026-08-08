@@ -9,9 +9,21 @@ import pytest
 
 from factories import make_client, make_offer, make_rules
 from feasibility.engine import evaluate_offer
-from feasibility.models import default_first_payment_date, load_offer, offer_total_cents
+from feasibility.models import (
+    Client,
+    LedgerEntry,
+    default_first_payment_date,
+    load_offer,
+    offer_total_cents,
+)
 from feasibility.money import round_half_up
-from feasibility.shapes import _compositions, candidates, payment_floors
+from feasibility.shapes import (
+    _compositions,
+    _floor_runs,
+    candidates,
+    is_valid,
+    payment_floors,
+)
 from feasibility.sim import DatedAmount, cadence_dates, net_deltas
 from invariants import assert_schedule_valid
 
@@ -166,6 +178,79 @@ def test_a_schedule_reachable_only_by_singleton_runs_is_found():
     assert result.feasible is True
     assert [r.creditor_payment_cents for r in result.schedule] == [1000, 2000, 7000]
     assert all(r.balance_cents == 0 for r in result.schedule)
+    assert_schedule_valid(client, offer, rules, result)
+
+
+def test_an_early_level_is_raised_when_divisibility_demands_it():
+    """Regression: only the last free level used to be nudged.
+
+    Runs (1, 2, 2) with floors [100, 300, 300, 400, 400] and a total of 1801. The
+    minimal first level of 100 leaves 1701 for two 2-payment runs, and every level
+    choice after it keeps the remainder odd — a 2-payment run can never absorb that.
+    The only way through is to lift the *first* level to 101. Cash is exactly
+    [101, 401, 701, 1251, 1801] cumulative, so no other vector fits either.
+    """
+    rules = make_rules(
+        max_terms=5, max_payments=5, min_payment_cents=100, max_token_pays=9,
+        min_payment_tiers=[[2, 300], [4, 400]], max_segments=3,
+    )
+    target = [101, 300, 300, 550, 550]
+    assert is_valid(target, 1801, rules)
+    assert target in candidates(1801, rules, 5)
+
+    cumulative = [101, 401, 701, 1251, 1801]
+    amounts = [cumulative[0]] + [
+        cumulative[i] - cumulative[i - 1] for i in range(1, len(cumulative))
+    ]
+    dates = [date(2026, m, 1) for m in range(1, 7)]
+    client = Client(
+        draft_amount_cents=amounts[0], draft_day=1,
+        first_draft_date=dates[0], last_draft_date=dates[-1],
+        as_of_date=date(2025, 12, 31), current_balance_cents=0,
+        ledger=[LedgerEntry(dates[i], amounts[i], "credit") for i in range(5)]
+        + [LedgerEntry(dates[5], 0, "credit")],
+    )
+    offer = make_offer(1801, settlement_pct=1.0)
+
+    result = evaluate_offer(client, offer, rules)
+    assert result.feasible is True
+    assert [r.creditor_payment_cents for r in result.schedule] == target
+    assert_schedule_valid(client, offer, rules, result)
+
+
+def test_the_floors_own_run_placement_is_never_dropped_by_the_budget():
+    """Regression: the composition budget cut the one placement that mattered.
+
+    Floors group as (3, 3, 3, 3, 2, 2) and sum to exactly the offer total, so the
+    floor vector is the unique legal schedule. That placement sits past the budget
+    in the exhaustive enumeration, so it is now seeded from the floors themselves.
+    """
+    rules = make_rules(
+        max_terms=16, max_payments=16, min_payment_cents=100, max_token_pays=99,
+        min_payment_tiers=[[4, 200], [7, 300], [10, 400], [13, 500], [15, 600]],
+        max_segments=6,
+    )
+    floors = payment_floors(16, rules)
+    assert _floor_runs(floors) == (3, 3, 3, 3, 2, 2)
+    assert sum(floors) == 5200  # pinned: only the floor vector can fit
+    assert _floor_runs(floors) in _compositions(16, 6, floors)
+    assert floors in candidates(5200, rules, 16)
+
+    dates = [date(2026 + (m // 12), (m % 12) + 1, 1) for m in range(18)]
+    client = Client(
+        draft_amount_cents=floors[0], draft_day=1,
+        first_draft_date=dates[0], last_draft_date=dates[-1],
+        as_of_date=date(2025, 12, 31), current_balance_cents=0,
+        ledger=[
+            LedgerEntry(d, floors[i] if i < 16 else 0, "credit")
+            for i, d in enumerate(dates)
+        ],
+    )
+    offer = make_offer(5200, settlement_pct=1.0)
+
+    result = evaluate_offer(client, offer, rules)
+    assert result.feasible is True
+    assert [r.creditor_payment_cents for r in result.schedule] == floors
     assert_schedule_valid(client, offer, rules, result)
 
 

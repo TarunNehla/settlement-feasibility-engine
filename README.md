@@ -15,7 +15,7 @@ python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
 
 python run.py cases/case1_feasible_even   # prints the Result as JSON
-pytest -q                                 # 58 tests, run from the repo root
+pytest -q                                 # 60 tests, run from the repo root
 ```
 
 ## Layout
@@ -65,10 +65,10 @@ it *is* a search — just a less obvious one.
 
 The legal space is also small. `k` is capped by
 `min(max_payments, max_terms, cadence dates)`, and each `k` contributes one vector
-per step placement: 6 candidates for case 1, 9 for case 2, 70 for case 4.
-Simulating all of them costs well under a millisecond, so enumeration is both
-exhaustively correct over that space and effectively free. This is not brute force
-standing in for a smarter method; at this size it *is* the smarter method.
+per step placement, with several level assignments each. Simulating them all costs
+a few milliseconds per case, so enumeration is both correct over that space and
+cheap enough not to matter. This is not brute force standing in for a smarter
+method; at this size it *is* the smarter method.
 
 ### The fee needs no search
 
@@ -165,13 +165,20 @@ step placement is enumerated by generating every composition of `k` into at most
 halfway mark; `(1, 1, 1)` is three singleton runs. Nothing is prescribed — the
 objective picks between them.
 
-Within a placement each level sits as low as the rules allow: on the highest floor
-inside its run, or on the previous level where that binds. The final level then
-absorbs whatever makes the sum exact. Where that doesn't divide evenly across the
-last run, the last *free* level is nudged up a cent at a time — at most
-`runs[-1]` tries, since each nudge shifts the remainder by a fixed step and the
-residues cycle with that period. Nudging is preferred over restructuring because
-it is the smallest possible concession.
+Within a placement the levels are **searched**, ascending, rather than derived.
+Deriving them was my first attempt — put each level on the highest floor inside
+its run and let the last absorb the remainder — and it is wrong, because exact-sum
+divisibility does not always permit the minimal assignment. With runs `(1, 2, 2)`,
+floors `[100, 300, 300, 400, 400]` and a total of 1801, a first level of 100 leaves
+an odd remainder that a 2-payment run can never absorb, *whatever* the levels after
+it. The only way through is to lift the **first** level to 101. A heuristic that
+adjusts the last free level cannot find that, and reports the offer infeasible.
+
+Because levels ascend, the search yields the lexicographically smallest assignments
+first — the ones the objective wants, since the lowest early payments leave the most
+cash for the fee. Several are kept per placement rather than only the first: the
+lex-smallest assignment is not always the one the *cash* admits, because a lower
+first level forces a larger tail that a thin late balance may not cover.
 
 `max_segments == 1` leaves only the single-run composition, i.e. a flat line, which
 exists only when `offer_total` divides evenly by `k`.
@@ -291,8 +298,11 @@ Rejected. A balloon is just a payment vector; giving it a private path would mea
 two implementations of §5 to keep in agreement.
 
 **Hand-writing a couple of staircase templates** rather than enumerating step
-placements. That is what I did first, and it was wrong: it produced incorrect
-*verdicts*, not merely suboptimal schedules. Replaced by composition enumeration.
+placements, and later **deriving** the levels within a placement instead of
+searching them. Both were wrong in the same way: they produced incorrect
+*verdicts*, not merely suboptimal schedules, because a legal staircase can require
+a placement or an early level that no closed form reaches. Replaced by composition
+enumeration plus an ascending level search.
 
 **Solving Part 2 arithmetically from the cash shortfall.** Rejected as unsound;
 see above.
@@ -305,32 +315,34 @@ buy nothing and cost readability.
 
 ## Known edge cases and limitations
 
-- **The staircase generator covers every step placement but not every level
-  assignment.** All compositions of `k` into at most `max_segments` runs are
-  enumerated, each with its levels pushed as low as the floors and monotonicity
-  allow. What is *not* enumerated is a deliberately raised early level within a
-  fixed placement: with floors `[1, 2, 2]` and total 10 it generates `[1, 2, 7]`
-  but not `[1, 4, 5]`. Raising an early level pays the creditor more, sooner, which
-  the objective never prefers — it can only ever be needed when the resulting large
-  final payment is unaffordable, and the flat line and shorter schedules cover most
-  of that ground. Closing the gap fully means enumerating level values, whose range
-  is `offer_total / k` wide; I judged that poor value here. **This remains the one
-  place where a `feasible: false` could in principle be wrong**, so it is the first
-  thing I would fix given more time.
-- **Step-placement enumeration is capped** at 4000 compositions
-  (`shapes._MAX_COMPOSITIONS`), since the count grows as `2**(k-1)` when
-  `max_segments` is large. What the cap drops is therefore load-bearing, so the
-  ordering is deliberate rather than incidental: the flat line comes first, then
-  "singleton runs, then one tail run" for each permitted part count, and only then
-  the exhaustive enumeration. That priority family is the one the objective wants —
-  it lets the early payments each sit on their own floor — and its last member is
-  the all-singleton placement, the only one that can produce the floor vector
-  itself. That matters because when `sum(floors) == offer_total` every payment is
-  pinned to its floor and the floor vector is the *sole* legal schedule; generating
-  fewest-parts-first used to drop it and report an affordable offer infeasible.
-  For scale, `k = 12` with `max_segments = 4` gives 232 placements and never
-  approaches the cap; `k = 16` with `max_segments = 16` has 32768 and relies
-  entirely on the ordering.
+- **Staircase generation is bounded in two places, and both bounds are ordered so
+  that what gets dropped is the least useful.** This is the part of the code that
+  needed the most correction, and the honest summary is that every heuristic
+  shortcut I tried here produced wrong *verdicts*, not merely worse schedules.
+  - **Step placements** are capped at 4000 compositions
+    (`shapes._MAX_COMPOSITIONS`), since the count grows as `2**(k-1)`. Order:
+    the flat line; the floors' own equal-value runs; "singleton runs then one tail
+    run" per part count; then the exhaustive enumeration. The second of those is
+    seeded directly from the floors because when `sum(floors) == offer_total` every
+    payment is pinned and the floor vector is the *sole* legal schedule — with
+    `k = 16` and `max_segments = 6` its placement `(3, 3, 3, 3, 2, 2)` sits past the
+    budget in the exhaustive order, and an affordable offer was rejected.
+  - **Level assignments** keep the 6 lowest per placement, under a 3000-node search
+    budget (`_MAX_LEVEL_VECTORS`, `_MAX_LEVEL_NODES`). The level range is
+    `offer_total / k` wide, so it cannot be exhausted; ascending order means the cap
+    drops only assignments that pay the creditor more, earlier.
+  - **What could still in principle be missed:** a placement past the composition
+    budget that is not in the priority family, or a level assignment past the sixth
+    for its placement. Both require a rulebook far outside the provided cases
+    (`max_segments >= 6` with a long horizon) *and* a cash profile that admits only
+    that one vector. A complete answer would need the cash-derived prefix-sum caps
+    pushed into the generator to prune, which would break the clean separation
+    between `shapes.py` and `sim.py`; I judged that the wrong trade for this
+    exercise, but it is the honest remaining gap.
+- **Widening the search changed case 4's schedule**, from `[2500]*5 + [9500]*5` to
+  `[2500]*6 + [11250]*4`. Both are legal; the new one uses all 6 token pays instead
+  of 5, pays the creditor less early, and therefore banks the fee sooner. The
+  earlier output was simply the best vector the narrower generator could see.
 - **A zero program fee makes the objective inert.** Every candidate ties and the
   tie-break decides alone. Case 3 is this case, and it is why case 3 returns
   `k = 5` rather than `k = 6`.
@@ -367,7 +379,7 @@ buy nothing and cost readability.
 
 ## Tests
 
-58 tests. `tests/invariants.py` holds a checker that runs the entire §5 checklist
+60 tests. `tests/invariants.py` holds a checker that runs the entire §5 checklist
 against a returned schedule — exact sum, consecutive placement, non-decreasing
 order, floors, the token count, bank-fee placement, no fee before the first
 payment, the segment cap, the date window at both ends, and non-negative balances. It deliberately
