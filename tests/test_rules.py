@@ -1,0 +1,288 @@
+"""The creditor rules the four provided cases never put under real pressure."""
+
+from __future__ import annotations
+
+from datetime import date
+
+from factories import make_client, make_offer, make_rules
+from feasibility.engine import evaluate_offer
+from feasibility.money import round_half_up
+from feasibility.shapes import payment_floors
+from feasibility.sim import cadence_dates
+from invariants import assert_schedule_valid
+
+
+def _payments(client, offer, rules) -> list[int]:
+    result = evaluate_offer(client, offer, rules)
+    assert result.feasible is True, "fixture was meant to be feasible"
+    return assert_schedule_valid(client, offer, rules, result)
+
+
+# --- floors ------------------------------------------------------------------
+
+
+def test_floors_stack_base_tier_and_token_cap():
+    """§5.4 as a pure function, where no tie-break can obscure it."""
+    rules = make_rules(
+        max_terms=8, max_payments=8, max_token_pays=2, min_payment_tiers=[[5, 9000]]
+    )
+    assert payment_floors(8, rules) == [
+        2500,  # 1: base
+        2500,  # 2: base, second and last token pay
+        2501,  # 3: token allowance spent, must now exceed the base
+        2501,  # 4
+        9000,  # 5: tier takes over
+        9000,  # 6
+        9000,  # 7
+        9000,  # 8
+    ]
+
+
+def test_floors_never_decrease_even_when_a_tier_sits_below_the_base():
+    """A tier under the base must not let a later payment undercut an earlier one."""
+    rules = make_rules(min_payment_tiers=[[2, 1000]], max_token_pays=4)
+    floors = payment_floors(4, rules)
+    assert floors == sorted(floors)
+    assert all(f >= 2500 for f in floors)
+
+
+def test_a_tier_already_above_the_base_absorbs_the_token_bump():
+    """No +1 nudge where a tier has already lifted the floor clear of the base."""
+    rules = make_rules(max_token_pays=1, min_payment_tiers=[[2, 6000]])
+    assert payment_floors(3, rules) == [2500, 6000, 6000]
+
+
+def test_token_pay_cap_changes_the_schedule_it_would_otherwise_pick():
+    """Same fixture twice: the cap is what stops a payment sitting at the base."""
+    client = make_client(10000, 5)
+    offer = make_offer(20000, settlement_pct=1.0)
+
+    permitted = _payments(client, offer, make_rules(max_token_pays=4, program_fee_pct=0.4))
+    banned = _payments(client, offer, make_rules(max_token_pays=0, program_fee_pct=0.4))
+
+    assert permitted[0] == 2500  # allowed to sit exactly at the base
+    assert banned[0] == 2501  # forced one cent over, and no further
+
+
+def test_token_pay_cap_of_zero_bans_the_base_minimum_outright():
+    client = make_client(10000, 5)
+    offer = make_offer(20000, settlement_pct=1.0)
+    rules = make_rules(max_token_pays=0, program_fee_pct=0.4)
+
+    payments = _payments(client, offer, rules)
+
+    assert all(p > 2500 for p in payments)
+    assert min(payments) == 2501  # one cent over is enough
+
+
+def test_tier_lifts_the_floor_from_its_payment_number_onward():
+    """Same fixture with and without a tier on payment 2."""
+    client = make_client(10000, 5)
+    offer = make_offer(20000, settlement_pct=1.0)
+
+    untiered = _payments(client, offer, make_rules(program_fee_pct=0.4))
+    tiered = _payments(
+        client, offer, make_rules(min_payment_tiers=[[2, 9000]], program_fee_pct=0.4)
+    )
+
+    assert untiered[1] == 8750  # freely chosen, below the tier we are about to add
+    assert tiered[1] >= 9000  # now floored
+    assert tiered != untiered
+
+
+def test_ties_on_fee_earliness_are_broken_toward_fewer_payments():
+    """A documented design choice, not an accident.
+
+    Four payments and three both bank the whole fee on the same dates here, so the
+    solver takes three — fewer payment dates means fewer bank fees, which leaves
+    more in the account for the client.
+    """
+    client = make_client(10000, 5)
+    offer = make_offer(20000, settlement_pct=1.0)
+    rules = make_rules(program_fee_pct=0.4)
+
+    payments = _payments(client, offer, rules)
+
+    assert payments == [2500, 8750, 8750]
+
+
+# --- shape ------------------------------------------------------------------
+
+
+def test_max_segments_of_one_collapses_the_staircase_to_a_flat_line():
+    client = make_client(10000, 5)
+    offer = make_offer(20000, settlement_pct=1.0)
+    rules = make_rules(max_segments=1, program_fee_pct=0.4)
+
+    payments = _payments(client, offer, rules)
+
+    assert len(set(payments)) == 1
+    assert payments == [5000, 5000, 5000, 5000]
+
+
+def test_max_segments_of_two_permits_one_step_and_no_more():
+    client = make_client(10000, 5)
+    offer = make_offer(20000, settlement_pct=1.0)
+    rules = make_rules(max_segments=2, program_fee_pct=0.4)
+
+    payments = _payments(client, offer, rules)
+
+    assert len(set(payments)) == 2
+
+
+def test_segment_cap_is_ignored_when_ballooning_is_allowed():
+    """§4: a balloon may use as many levels as the floors produce."""
+    client = make_client(10000, 6)
+    offer = make_offer(30000, settlement_pct=1.0)
+    rules = make_rules(
+        max_terms=6,
+        max_payments=6,
+        max_segments=1,  # would forbid a staircase entirely
+        max_token_pays=2,
+        is_ballooning_allowed=True,
+        program_fee_pct=0.1,
+    )
+
+    result = evaluate_offer(client, offer, rules)
+    assert result.pay_shape_used == "balloon"
+    payments = assert_schedule_valid(client, offer, rules, result)
+    assert len(set(payments)) > 1
+
+
+def test_even_pays_wins_over_a_permitted_balloon():
+    """§5.7: when even_pays is set, ballooning is irrelevant."""
+    client = make_client(10000, 5)
+    offer = make_offer(20000, settlement_pct=1.0)
+    rules = make_rules(even_pays=True, is_ballooning_allowed=True)
+
+    result = evaluate_offer(client, offer, rules)
+    assert result.pay_shape_used == "even"
+    payments = assert_schedule_valid(client, offer, rules, result)
+    assert max(payments) - min(payments) <= 1
+
+
+# --- the calendar -----------------------------------------------------------
+
+
+def test_credits_are_applied_before_debits_on_a_shared_date():
+    """The draft and the payment both land on the 31st, starting from $0.
+
+    Debits-first would read -$100 on Jan 31 and call this infeasible. Credits-first
+    reads $0, which is allowed — so `feasible` is the whole assertion here.
+    """
+    client = make_client(10000, 4, draft_day=31)
+    offer = make_offer(10000, settlement_pct=1.0)
+    rules = make_rules()
+
+    result = evaluate_offer(client, offer, rules)
+
+    assert result.feasible is True
+    assert result.schedule[0].date == date(2026, 1, 31)
+    assert result.schedule[0].balance_cents == 0  # lands on exactly zero
+    assert_schedule_valid(client, offer, rules, result)
+
+
+def test_a_balance_of_exactly_zero_is_allowed_throughout():
+    """Every draft is consumed in full on the cadence date that follows it."""
+    client = make_client(10000, 4, draft_day=31)
+    offer = make_offer(40000, settlement_pct=1.0)
+    rules = make_rules(min_payment_cents=10000, max_segments=1)
+
+    payments = _payments(client, offer, rules)
+
+    assert payments == [10000] * 4
+    result = evaluate_offer(client, offer, rules)
+    assert all(row.balance_cents == 0 for row in result.schedule)
+
+
+def test_cadence_stops_at_the_horizon_not_at_max_payments():
+    """Twelve payments are permitted; only two cadence dates fit."""
+    client = make_client(10000, 3)  # drafts Jan 1, Feb 1, Mar 1 -> horizon Mar 1
+    offer = make_offer(5000, settlement_pct=1.0)
+    rules = make_rules(max_terms=12, max_payments=12)
+
+    assert cadence_dates(client, offer) == [date(2026, 1, 31), date(2026, 2, 28)]
+
+    result = evaluate_offer(client, offer, rules)
+    payments = assert_schedule_valid(client, offer, rules, result)
+    assert len(payments) <= 2
+    assert all(row.date <= client.last_draft_date for row in result.schedule)
+
+
+def test_first_payment_date_defaults_to_end_of_the_first_draft_month():
+    client = make_client(10000, 4)
+    offer = make_offer(10000, settlement_pct=1.0, first_payment_date=None)
+
+    assert cadence_dates(client, offer)[0] == date(2026, 1, 31)
+
+
+def test_mid_month_cadence_clamps_instead_of_rolling_to_month_end():
+    client = make_client(10000, 4, draft_day=30)
+    offer = make_offer(10000, settlement_pct=1.0, first_payment_date=date(2026, 1, 30))
+
+    # Jan 30 is not the last day of January, so the day number is preserved and
+    # merely clamped in February -- it must not become Mar 31.
+    assert cadence_dates(client, offer)[:3] == [
+        date(2026, 1, 30),
+        date(2026, 2, 28),
+        date(2026, 3, 30),
+    ]
+
+
+def test_committed_debits_are_respected_and_can_force_infeasibility():
+    client = make_client(10000, 4, debits=((date(2026, 2, 1), 25000),))
+    offer = make_offer(40000, settlement_pct=1.0)
+    rules = make_rules(min_payment_cents=10000)
+
+    assert evaluate_offer(client, offer, rules).feasible is False
+
+
+def test_entries_on_or_before_as_of_date_are_not_counted_twice():
+    """A pre-as_of credit is already inside current_balance_cents."""
+    from feasibility.models import LedgerEntry
+
+    client = make_client(10000, 5, current_balance_cents=5000)
+    client.ledger.insert(0, LedgerEntry(date(2025, 12, 1), 5000, "credit"))
+    rules = make_rules(min_payment_cents=10000)
+
+    # Spendable by the last cadence date is $50 already banked plus four $100
+    # drafts = $450, so $450 fits and $460 cannot. Replaying the December credit
+    # would show $500 and wrongly accept both.
+    assert evaluate_offer(client, make_offer(45000), rules).feasible is True
+    assert evaluate_offer(client, make_offer(46000), rules).feasible is False
+
+
+# --- bank fee and rounding --------------------------------------------------
+
+
+def test_bank_fee_is_charged_per_payment_date_and_never_on_a_fee_only_date():
+    client = make_client(10000, 6)
+    offer = make_offer(10000, settlement_pct=1.0)
+    rules = make_rules(
+        max_terms=6, max_payments=6, bank_fee_cents=500, program_fee_pct=0.5
+    )
+
+    result = evaluate_offer(client, offer, rules)
+    assert_schedule_valid(client, offer, rules, result)
+
+    paying = [r for r in result.schedule if r.creditor_payment_cents > 0]
+    fee_only = [r for r in result.schedule if r.creditor_payment_cents == 0]
+    assert paying and all(r.bank_fee_cents == 500 for r in paying)
+    assert all(r.bank_fee_cents == 0 for r in fee_only)
+
+
+def test_round_half_up_never_rounds_to_even():
+    assert round_half_up(0.5) == 1  # builtin round gives 0
+    assert round_half_up(1.5) == 2
+    assert round_half_up(2.5) == 3  # builtin round gives 2
+    assert round_half_up(-2.5) == -3  # away from zero
+    assert round_half_up(2.4) == 2
+
+
+def test_offer_total_and_program_fee_use_half_up_rounding():
+    from feasibility.models import offer_total_cents, program_fee_cents
+
+    # 0.5 * 12345 = 6172.5 -> half-up is 6173, half-to-even would give 6172.
+    offer = make_offer(12345, settlement_pct=0.5, original_cents=12345)
+    assert offer_total_cents(offer) == 6173
+    assert program_fee_cents(offer, make_rules(program_fee_pct=0.5)) == 6173

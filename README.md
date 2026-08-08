@@ -1,61 +1,343 @@
-# Settlement Feasibility & Fee Engine — Take-home
+# Settlement Feasibility & Fee Engine
 
-Welcome, and thanks for taking the time. The full problem is in
-[`ASSIGNMENT.md`](./ASSIGNMENT.md). This README is just orientation.
+Implementation of the take-home in [`ASSIGNMENT.md`](./ASSIGNMENT.md).
 
-## The task in one line
+`evaluate_offer(client, offer, rules)` decides whether a settlement offer fits the
+client's escrow account. If it does, it returns a schedule that collects our
+program fee as early as the rules allow. If it doesn't, it returns the minimum
+extra funding — as a one-off lump sum and as a uniform monthly increment — with
+each checked against its guardrail.
 
-Given a client's escrow account, a settlement offer, and a creditor's rules,
-decide whether the offer is affordable (and schedule it, collecting our fee as
-early as allowed) or — if not — compute the minimum extra funding needed.
-
-## Setup
+## Setup and run
 
 ```bash
-python3 -m venv venv && source venv/bin/activate
+python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
+
+python run.py cases/case1_feasible_even   # prints the Result as JSON
+pytest -q                                 # 48 tests, run from the repo root
 ```
 
 ## Layout
 
 ```
-hiring_takehome/
-├── ASSIGNMENT.md            # full specification — read this
-├── feasibility/
-│   ├── models.py            # data models, JSON loaders, date/EOM helpers (provided)
-│   └── engine.py            # >>> implement evaluate_offer here <<< (+ Result shape)
-├── cases/                   # four example cases (client.json / offer.json / creditor_rules.json)
-│   ├── case1_feasible_even
-│   ├── case2_infeasible_minima
-│   ├── case3_balloon
-│   └── case4_tiers
-├── tests/
-│   ├── test_smoke.py        # scaffolding sanity tests (pass out of the box)
-│   └── test_cases.py        # example expectations — make these pass, then add your own
-├── run.py                   # python run.py cases/<case>
-└── requirements.txt
+feasibility/
+├── money.py     round-half-up in exact decimal arithmetic
+├── models.py    data models, loaders, date helpers (provided; two functions fixed)
+├── shapes.py    floors and candidate payment vectors — the rulebook, no dates or cash
+├── sim.py       the date-by-date ledger walk and the program-fee split
+└── engine.py    evaluate_offer, the candidate search, and the Part 2 minima
+tests/
+├── invariants.py            independent §5 checker, re-derives rather than imports
+├── factories.py             builders for synthetic cases
+├── test_smoke.py            provided scaffolding tests
+├── test_cases.py            provided expectations, plus full-invariant runs
+├── test_rules.py            floors, shapes, calendar, rounding
+└── test_additional_funds.py Part 2 minima and guardrails
 ```
 
-## Run
+---
 
-```bash
-# evaluate a single case (prints the Result as JSON)
-python run.py cases/case1_feasible_even
+## Approach
 
-# tests
-pytest -q
+The problem splits cleanly along one line: **what the creditor's rulebook permits**
+is independent of **what the client's cash can survive**. So `shapes.py` knows
+nothing about dates or money, `sim.py` knows nothing about creditor rules, and
+`engine.py` is the only place the two meet.
+
+```
+shapes.py  →  which payment vectors are legal?
+sim.py     →  does this vector survive the calendar, and when can we take our fee?
+engine.py  →  of the survivors, which one banks the fee earliest?
 ```
 
-Out of the box, `tests/test_smoke.py` passes and `tests/test_cases.py` fails —
-the latter is your target. Go beyond those four cases with your own tests.
+`evaluate_offer` generates every legal vector, simulates each, and keeps the best.
+The payment *shape* is therefore never hard-coded — it emerges from the objective.
 
-## What to submit
+### Why enumerate rather than construct
 
-Your implementation, your tests, and a short README section describing:
-- your approach and the alternatives you considered,
-- **your interpretation of the payment shapes** (even / staircase / balloon — we
-  left these loosely defined on purpose),
-- assumptions you made, and known edge cases / limitations.
+The obvious approach is to construct the answer directly: hug the floors early,
+push the bulk late, done. That doesn't work, because a vector must sum to
+`offer_total` **exactly**. Sitting on the floors leaves a remainder that usually
+won't divide evenly across the tail without breaking either the segment cap or
+non-decreasing order. Any direct construction needs backtracking, at which point
+it *is* a search — just a less obvious one.
 
-Budget ~5–6 hours. Prefer a correct, well-tested core over breadth. When in
-doubt, write down your assumption and keep going.
+The legal space is also tiny: at most `min(max_payments, max_terms, cadence dates)`
+values of `k`, times a step position, is roughly 50 vectors. Enumerating them is
+exhaustively correct and effectively free (the full suite runs in 0.06s). This is
+not brute force standing in for a smarter method; at this size it *is* the
+smarter method.
+
+### The fee needs no search
+
+The fee and the creditor payments compete for the same early dollars, so the walk
+in `sim.py` runs in two passes:
+
+1. **Mandatory pass** — creditor payments and bank fees only. If the balance goes
+   negative on any date, the candidate is dead; nothing can rescue it.
+2. **Fee pass** — the fee is elastic, so it is fitted into what the first pass
+   left behind.
+
+The second pass looks like it needs a search over fee placements. It doesn't.
+Banking `f` cents by date `t` lowers the balance on *every* date from `t` onward
+by `f`, so the cumulative fee at `t` is capped not by today's cash but by the
+**suffix minimum** of the mandatory-only balance:
+
+```
+mandatory balance:   $70   $140    $30   $200
+suffix minimum:      $30    $30    $30   $200
+                                    ↑ this trough handcuffs the two dates before it
+```
+
+That cap is non-decreasing by construction, so taking the most allowed at each
+date in order is provably the earliest possible split. One backward pass, no
+backtracking.
+
+This is worth stressing because the naive greedy — *take all the cash sitting
+there* — is **wrong**. It never drives the balance negative on the day, but it can
+starve a later creditor payment, which is mandatory and cannot be deferred.
+
+### Scoring
+
+Each surviving candidate is scored by its cumulative-fee-by-date vector, compared
+lexicographically: most banked by the first cadence date, then the second, and so
+on. That is the objective stated directly, rather than a proxy for it.
+
+---
+
+## Payment shapes — my interpretation
+
+This is the part the assignment leaves open, so here is exactly what I chose.
+
+### Shape selection
+
+```
+even_pays            → "even"       (§5.7 makes ballooning irrelevant, so it wins outright)
+is_ballooning_allowed → "balloon"
+neither              → "staircase"
+```
+
+**A permitted balloon is always taken.** The assignment says a balloon *may* be
+used, not that it must. But deferring the bulk to a single final payment dominates
+any staircase on this objective — every dollar not paid early is a dollar
+available for the fee — so a shape the creditor permits and the objective prefers
+is never worth declining. Case 3 confirms it: the balloon is what makes that offer
+feasible at all.
+
+### Even
+
+Divide `offer_total` by `k`, and place the remainder cents on the **latest**
+payments so the sequence stays non-decreasing (§5.7). `k` is chosen by the
+objective — in practice the largest `k`, since more payments means smaller early
+payments means more room for the fee. `max_segments` is ignored (§4), which matters
+for case 1: the vector `[8333, 8333, 8333, 8333, 8334, 8334]` uses two distinct
+levels against a `max_segments` of 1.
+
+### Balloon — and how token pays and tiers interact with it
+
+Every payment but the last sits **exactly on its floor**; the last absorbs the
+entire remainder. That is both objective-optimal and feasibility-optimal for a
+given `k`, so there is no trade-off to resolve.
+
+The interaction the assignment asks about falls out for free, because the early
+payments *are* the floor sequence:
+
+1. the token-pay allowance is spent first, at the base minimum;
+2. once `max_token_pays` payments have sat at the base, the floor becomes
+   `base + 1` — one cent is enough to "strictly exceed";
+3. any tier step-ups lift the floor further from their payment number onward;
+4. whatever is left lands on the balloon.
+
+So token pays and tiers shape the *run-up*, never the balloon itself. The balloon
+is a residual. `max_segments` does not apply (§4), which is what lets the run-up
+use as many distinct floor values as the tiers produce.
+
+A `k` of 1 is a legal balloon — a single payment absorbing everything — and is
+still reported as `"balloon"`.
+
+### Staircase — and where the steps go
+
+Two levels: a low run held at the floor, then one step up. For each possible run
+length `j` the low level is the *highest floor within that run* (i.e. as low as
+the rules permit), and the tail is whatever makes the sum exact. Every `j` is
+generated and the objective picks between them, so step placement is an outcome,
+not a rule.
+
+Exactness constrains this: the tail must be uniform to stay within two levels,
+which requires `(offer_total - j × low) % (k - j) == 0`. Where it doesn't divide,
+`low` is nudged up by a cent at a time — at most `k - j` tries, since the
+congruence repeats with that period. Nudging `low` is preferred over raising the
+tail because it is the smallest possible concession: it costs a few cents early
+rather than restructuring the schedule.
+
+When `max_segments >= 3` there's a second option — keep `low` exactly on its floor
+and split the tail as-equal-as-possible, spending the third level on the remainder.
+Both candidates are generated and scored.
+
+`max_segments == 1` collapses to a flat line, and only exists when `offer_total`
+divides evenly by `k`.
+
+### Tie-breaks
+
+When two candidates bank the fee identically, the one with **fewer payments**
+wins. Fewer payment dates means fewer bank fees, which leaves more in the account
+for the client. This matters more than it sounds: when `program_fee_pct` is 0 the
+objective is completely inert and *every* candidate ties, so the tie-break is the
+whole decision. Case 3 is exactly that case.
+
+---
+
+## Part 2 — minimum additional funds
+
+Both levers are searched the same way, because both are **monotone**: extra cash
+never turns a feasible schedule infeasible. So each is a doubling probe to bracket
+the answer, then a bisect — about 30 `solve()` calls apiece.
+
+**Lump sum.** Placed on `as_of_date + 1 day` (clamped to the horizon). Since an
+earlier lump is weakly more useful, that single earliest permitted date *dominates*
+every other choice — which makes the amount found there the global minimum and
+removes the need to search over dates as well as amounts.
+
+**Monthly increment.** Added to every ledger credit dated after `as_of_date`.
+`num_drafts` counts those drafts, including any that arrive too late to help.
+
+I deliberately did **not** compute either figure analytically from the cash
+shortfall, even though that looks tempting. Adding money can change *which shape
+is optimal*, and therefore which schedule is being tested — so the shortfall of
+the current best schedule is not the shortfall of the eventual one. Re-solving
+from scratch at each probe is the only way to stay correct.
+
+The two answers legitimately disagree, as §8 predicts. Case 2 needs $100 as a
+lump but $25 × 5 = $125 as an increment, because only four of the five drafts land
+on or before the last cadence date — the fifth increment is dead weight.
+
+### Guardrails
+
+```
+lump      rejected when L > round(0.65 × offer_total)
+increment rejected when X > max($100, round(0.40 × draft_amount))
+```
+
+Reported independently; one can fail while the other passes. A rejected option
+still reports its amount, with a `reason`.
+
+---
+
+## Assumptions
+
+1. **The offer's balance field is `current_balance_cents`, not
+   `creditor_balance_cents`.** ASSIGNMENT.md §3 states the field was renamed, but
+   the skeleton was not: `models.Offer`, `load_offer`, and all four
+   `cases/*/offer.json` use `current_balance_cents`. Code and fixtures agree with
+   each other, so I followed them rather than the prose. Renaming would break the
+   provided cases.
+
+2. **`round()` in the provided `models.py` was a bug, and I fixed it.**
+   `offer_total_cents` and `program_fee_cents` used Python's builtin `round` on a
+   float product, which is half-to-*even* — precisely what §3 forbids. Latent on
+   the four given cases, which all land on integers, but `0.5 × 12345` returned
+   6172 instead of 6173. Both now route through `money.pct_of_cents`, which works
+   in `Decimal` (via `str`, to avoid binary-float drift) with `ROUND_HALF_UP`.
+
+3. **Program fee may only be taken on cadence dates**, per §5.6's "split across
+   cadence dates". Cadence dates continue to the horizon even past the last
+   creditor payment, since `max_payments` caps *payments*, not fee-only dates.
+
+4. **"Credits before debits" is implemented as a single end-of-date check.** The
+   two are equivalent: the rule exists so that a mid-date dip doesn't count as a
+   breach, which is exactly what netting each date achieves.
+
+5. **The ledger is sorted before simulating** — case 3's is deliberately out of
+   date order — and entries dated on or before `as_of_date` are skipped, since
+   they are already inside `current_balance_cents`.
+
+6. **Committed debits are simulated even if dated past the horizon.** They are
+   fixed facts; the horizon restricts only what we *schedule*.
+
+7. **`FundsOption.amount_cents` widened to `int | None`.** The assignment assumes
+   a minimum always exists, but it need not: if the rulebook admits no legal
+   vector at any `k` (say `offer_total` below `min_payment_cents`), or if no
+   cadence date fits before the horizon, then no amount of money helps. I report
+   `null` with `within_guardrail: false` and a reason saying the constraint is
+   structural. Detected by probing the entire outflow, which is a hard upper bound
+   on any useful contribution. JSON keys are unchanged.
+
+8. **A balloon is taken whenever permitted**, and **`even_pays` beats a permitted
+   balloon** — both argued above.
+
+---
+
+## Alternatives considered
+
+**Constructing one schedule directly instead of enumerating.** Rejected: exact-sum
+divisibility means the floor-hugging vector is frequently illegal, so a direct
+construction needs backtracking anyway. Enumeration is the same work, stated
+honestly.
+
+**Searching fee placements jointly with payment vectors.** Rejected once the
+suffix-minimum argument made it unnecessary — it would have multiplied the search
+space for an answer available in one backward pass.
+
+**Treating the balloon as its own code path with bespoke feasibility logic.**
+Rejected. A balloon is just a payment vector; giving it a private path would mean
+two implementations of §5 to keep in agreement.
+
+**Exhaustively enumerating staircases of 3 and 4 levels.** Not done — see
+limitations.
+
+**Solving Part 2 arithmetically from the cash shortfall.** Rejected as unsound;
+see above.
+
+**An LP or DP formulation.** Correct but disproportionate. The legal space is ~50
+vectors and the fee sub-problem has a closed form, so a solver dependency would
+buy nothing and cost readability.
+
+---
+
+## Known edge cases and limitations
+
+- **The staircase generator is not exhaustive above two levels.** It explores
+  two-level staircases at every step position, plus a three-level variant when
+  `max_segments >= 3`. With `max_segments == 4` there could in principle be a
+  four-level vector that banks the fee marginally earlier. I judged the added
+  search space poor value against the objective, since the first level — the one
+  the objective actually cares about — is already at its floor in the candidates
+  generated. This is the main place I traded completeness for simplicity.
+- **A zero program fee makes the objective inert.** Every candidate ties and the
+  tie-break decides alone. Case 3 is this case, and it is why case 3 returns
+  `k = 5` rather than `k = 6`.
+- **Floors are clamped to be non-decreasing.** A rulebook with a tier *below*
+  `min_payment_cents` would otherwise produce a floor that drops, letting a later
+  payment legally undercut an earlier one and contradicting §5.3.
+- **`max_token_pays` is enforced positionally.** Because payments are
+  non-decreasing, those equal to the base minimum are always a prefix, so "at most
+  N may equal the base" is equivalent to "position N+1 onward must exceed it". The
+  invariant checker also verifies the count directly, from the other direction.
+- **`first_payment_date` past the horizon** yields zero cadence dates and a
+  structurally infeasible offer, not a crash.
+- **Cases 2, 3 and 4 have `original_balance == current_balance`.** Only case 1
+  distinguishes them, so it is the only case that catches reading the wrong field
+  for the fee or the offer.
+- **Bank fees are charged per payment *date*.** With one payment per cadence date
+  this is the same as per payment; the code keys on the date so it stays correct
+  either way.
+
+## Tests
+
+48 tests. `tests/invariants.py` holds a checker that runs the entire §5 checklist
+against a returned schedule — exact sum, consecutive placement, non-decreasing
+order, floors, the token count, bank-fee placement, no fee before the first
+payment, the segment cap, the horizon, and non-negative balances. It deliberately
+**re-derives** floors, the cadence, and the balances from `feasibility.models` and
+the spec text rather than importing the solver's own helpers, so a shared bug in
+`shapes.py` or `sim.py` cannot hide from it. Every feasible fixture is run through
+it.
+
+Beyond that: the four provided cases; floors as a pure function; each shape under
+a rulebook that makes it binding; with/without comparisons proving that tiers and
+the token cap actually change the chosen schedule; same-day credit/debit ordering;
+balances landing on exactly zero; cadence truncation at the horizon; mid-month
+versus end-of-month cadence; the `as_of_date` double-count trap; half-up rounding;
+and for Part 2, minimality proofs (the answer works, one cent less does not),
+both guardrails, independent verdicts, and both structural-infeasibility paths.
